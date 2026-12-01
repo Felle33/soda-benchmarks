@@ -1,5 +1,5 @@
 // Schedules for scripts/tosa_to_lcs.sh. The new flow runs one of the
-// partitions, @tasks (default) or @tasks_trmm (LCS_ENTRY). @tile, @promote,
+// partitions; the compiler picks the entry (@tasks, @tasks_gemm, @tasks_conv). @tile, @promote,
 // @multibuffer and @split are the old flow's (step 7 of
 // docs/LinalgToLCSPlan.md drops them).
 module attributes {transform.with_named_sequence} {
@@ -58,6 +58,40 @@ module attributes {transform.with_named_sequence} {
     %dispatch = transform.sodap.create_tasks %func groups(%compute1, %compute2)
         : (!transform.any_op, !transform.any_op, !transform.any_op) -> !transform.any_op
     transform.include @tile_tasks failures(propagate) (%func) : (!transform.any_op) -> ()
+    transform.yield
+  }
+
+  // GEMM from LCS_TILES=operators: the matmul with its consumer, the
+  // alpha/beta epilogue, in one task, as the measured engine (the fill joins
+  // them through its init). Tile sizes [[M, N, K]]: the epilogue's M and N,
+  // then K of the fused matmul. The epilogue's loops end at tensor.dim of the
+  // untiled matmul: canonicalization folds them to M and N (the shapes are
+  // arguments), and the untiled matmul goes.
+  transform.named_sequence @tasks_gemm(%root: !transform.any_op {transform.readonly}) {
+    %func = transform.structured.match ops{["func.func"]} in %root : (!transform.any_op) -> !transform.any_op
+    %matmul = transform.structured.match ops{["linalg.matmul"]} in %func : (!transform.any_op) -> !transform.any_op
+    %consumer = transform.get_consumers_of_result %matmul[0] : (!transform.any_op) -> !transform.any_op
+    %compute = transform.merge_handles %matmul, %consumer : !transform.any_op
+    %dispatch = transform.sodap.create_tasks %func groups(%compute)
+        : (!transform.any_op, !transform.any_op) -> !transform.any_op
+    transform.include @tile_tasks failures(propagate) (%func) : (!transform.any_op) -> ()
+    transform.apply_patterns to %func {
+      transform.apply_patterns.canonicalization
+    } : !transform.any_op
+    transform.yield
+  }
+
+  // One source direct-convolution contraction and its scalar epilogue.
+  // The shared tiler creates the loop nest and fuses bias/activation.
+  transform.named_sequence @tasks_conv(%root: !transform.any_op {transform.readonly}) {
+    %func = transform.structured.match ops{["func.func"]} in %root : (!transform.any_op) -> !transform.any_op
+    %compute = transform.structured.match ops{["linalg.generic"]} in %func : (!transform.any_op) -> !transform.any_op
+    %dispatch = transform.sodap.create_tasks %func groups(%compute)
+        : (!transform.any_op, !transform.any_op) -> !transform.any_op
+    transform.include @tile_tasks failures(propagate) (%func) : (!transform.any_op) -> ()
+    transform.apply_patterns to %func {
+      transform.apply_patterns.canonicalization
+    } : !transform.any_op
     transform.yield
   }
 

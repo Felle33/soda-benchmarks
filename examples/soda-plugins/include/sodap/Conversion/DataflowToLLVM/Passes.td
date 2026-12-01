@@ -67,6 +67,46 @@ def EmitBambuArchitecture :
   let dependentDialects = ["::mlir::sodap::dataflow::DataflowDialect"];
 }
 
+def ApplyLCSTransform : Pass<"sodap-apply-lcs-transform", "::mlir::ModuleOp"> {
+  let summary = "Configure and apply operator transform library inside the compiler";
+  let options = [
+    Option<"family", "family", "std::string", "\"gemm\"", "Operator family">,
+    Option<"lanes", "lanes", "unsigned", "64", "Core lanes">,
+    Option<"transformFile", "transform-file", "std::string", "\"\"", "Transform library">,
+    Option<"reportDir", "report-dir", "std::string", "\".\"", "Reports directory">
+  ];
+}
+
+def EmitHLSConfiguration : Pass<"sodap-emit-hls-configuration", "::mlir::ModuleOp"> {
+  let summary = "Write fixed-format HLS constraints and compute provenance";
+  let options = [
+    Option<"lanes", "lanes", "unsigned", "64", "FP32 unit constraint per task">,
+    Option<"directory", "directory", "std::string", "\".\"", "Output directory">
+  ];
+}
+
+def SelectKernelTiles : Pass<"sodap-select-kernel-tiles", "::mlir::ModuleOp"> {
+  let summary = "Select single-kernel tiles on the scheduled IR";
+  let options = [
+    Option<"lanes", "lanes", "unsigned", "64", "Core FP32 lane budget">,
+    Option<"plmBytes", "plm-bytes", "uint64_t", "327680", "Final local storage budget">,
+    Option<"reuseBytes", "reuse-bytes", "uint64_t", "262144", "Reuse admission budget">,
+    Option<"dmaWidth", "dma-width", "unsigned", "64", "Packed transport width">,
+    Option<"wordStride", "word-stride", "unsigned", "2", "Legacy DMA word stride">,
+    Option<"requestCycles", "request-cycles", "unsigned", "64", "DMA request cost">,
+    Option<"wordCycles", "word-cycles", "unsigned", "1", "DMA word cost">,
+    Option<"transformFile", "transform-file", "std::string", "\"\"", "Transform library">,
+    Option<"reportDir", "report-dir", "std::string", "\".\"", "Search reports directory">,
+    Option<"tileSizes", "tile-sizes", "std::string", "\"\"",
+           "Tile sizes to use instead of the search, as tile_sizes.txt reports them">
+  ];
+}
+
+def SnapshotKernelIR : Pass<"sodap-snapshot-kernel-ir", "::mlir::ModuleOp"> {
+  let summary = "Write an intermediate single-kernel module without changing it";
+  let options = [Option<"file", "file", "std::string", "\"\"", "Output filename">];
+}
+
 def PrepareComputeBudget : Pass<"sodap-prepare-compute-budget", "::mlir::ModuleOp"> {
   let summary = "Normalize FP32 contractions and allocate one shared compute budget";
   let options = [

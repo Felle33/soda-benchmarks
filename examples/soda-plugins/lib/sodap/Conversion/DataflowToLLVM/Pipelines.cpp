@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "sodap/Conversion/DataflowToLLVM/Passes.h"
+#include "KernelPipeline.h"
 #include "sodap/Dialect/Dataflow/Transforms/Passes.h"
 
 #include "mlir/Conversion/Passes.h"
@@ -15,6 +16,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "mlir/Transforms/Passes.h"
+#include "llvm/Support/ErrorHandling.h"
 
 using namespace mlir;
 
@@ -42,6 +44,25 @@ struct DataflowToLLVMPipelineOptions
   Option<std::string> includePandaPath{
       *this, "include-panda-path", llvm::cl::init(SODAP_BAMBU_INCLUDE),
       llvm::cl::desc("Directory holding ac_channel.h")};
+};
+struct KernelHostOptions : public PassPipelineOptions<KernelHostOptions> {
+  Option<bool> profile{*this,"profile",llvm::cl::init(false),llvm::cl::desc("Add profiling counters to the host")};
+  Option<unsigned> dmaWidth{*this,"dma-width",llvm::cl::init(64)};
+  Option<std::string> directory{*this,"directory",llvm::cl::init(".")};
+};
+struct SingleKernelBackendOptions : public PassPipelineOptions<SingleKernelBackendOptions> {
+  Option<std::string> schedule{*this,"schedule",llvm::cl::init("overlap")};
+  Option<unsigned> lanes{*this,"lanes",llvm::cl::init(64)};
+  Option<unsigned> dmaWidth{*this,"dma-width",llvm::cl::init(64)};
+  Option<unsigned> wordStride{*this,"word-stride",llvm::cl::init(2)};
+  Option<uint64_t> plmBytes{*this,"plm-bytes",llvm::cl::init(327680)};
+  Option<uint64_t> reuseBytes{*this,"reuse-bytes",llvm::cl::init(262144)};
+  Option<unsigned> requestCycles{*this,"request-cycles",llvm::cl::init(64)};
+  Option<unsigned> wordCycles{*this,"word-cycles",llvm::cl::init(1)};
+  Option<std::string> transformFile{*this,"transform-file",llvm::cl::init("")};
+  Option<std::string> reportDir{*this,"report-dir",llvm::cl::init(".")};
+  Option<std::string> tileSizes{*this,"tile-sizes",llvm::cl::init(""),
+    llvm::cl::desc("Tile sizes instead of the search, as tile_sizes.txt reports them")};
 };
 } // namespace
 
@@ -93,4 +114,54 @@ void mlir::sodap::registerDataflowToLLVMPipeline() {
         pm.addPass(createCanonicalizerPass());
         pm.addPass(createCSEPass());
       });
+  PassPipelineRegistration<SingleKernelBackendOptions>(
+      "sodap-single-kernel-backend",
+      "Select and lower single-kernel tiles with shared compute/storage heuristics",
+      [](OpPassManager &pm, const SingleKernelBackendOptions &o) {
+        std::string dir=o.reportDir;
+        bool serialTasks = o.schedule == "serial-tasks";
+        if (!serialTasks && o.schedule != "overlap")
+          llvm::report_fatal_error("unknown single-kernel schedule");
+        // Tiles are selected on the overlap schedule; serial-tasks lowers that winner with one slot.
+        std::string common="dma-data-width="+std::to_string(o.dmaWidth)+
+          " request-cycles="+std::to_string(o.requestCycles)+" word-cycles="+
+          std::to_string(o.wordCycles)+" dma-word-stride="+std::to_string(o.wordStride)+
+          " plm-bytes="+std::to_string(o.plmBytes);
+        auto snapshot=[&](StringRef name) {
+          return "sodap-snapshot-kernel-ir{file="+dir+"/"+name.str()+".mlir},";
+        };
+        std::string pipeline=
+          "sodap-select-kernel-tiles{lanes="+
+          std::to_string(o.lanes)+" plm-bytes="+std::to_string(o.plmBytes)+
+          " reuse-bytes="+std::to_string(o.reuseBytes)+" dma-width="+std::to_string(o.dmaWidth)+
+          " word-stride="+std::to_string(o.wordStride)+" request-cycles="+
+          std::to_string(o.requestCycles)+" word-cycles="+std::to_string(o.wordCycles)+
+          " transform-file="+o.transformFile.getValue()+" report-dir="+dir+
+          (o.tileSizes.empty() ? "" : " tile-sizes="+o.tileSizes.getValue())+"},"+
+          snapshot("tasks")+"builtin.module("+kernel::bufferize()+"),"+snapshot("bufferized")+
+          "builtin.module("+kernel::schedule(o.reuseBytes,serialTasks)+"),"+
+          snapshot("dataflow")+"sodap-dataflow-report-cost{"+common+" file="+dir+"/schedule_cost.json},"+
+          "builtin.module("+kernel::transport(o.dmaWidth,o.wordStride)+
+          kernel::compute(o.lanes,o.plmBytes,dir+"/compute_plan.json",dir+"/compute_storage.json")+
+          ",sodap-register-block-matmul{rows=1 cols=1},canonicalize,cse,"
+          "func.func(convert-linalg-to-loops),"+kernel::llvmBackend()+"),sodap-tiles-to-llvm,sodap-emit-hls-configuration{lanes="+
+          std::to_string(o.lanes)+" directory="+dir+"}";
+        if (failed(parsePassPipeline(pipeline,pm)))
+          llvm::report_fatal_error("cannot construct single-kernel backend pipeline");
+      });
+
+  PassPipelineRegistration<>("sodap-kernel-cpu-frontend","Single-kernel CPU reference frontend",
+      [](OpPassManager &pm) {
+        if(failed(parsePassPipeline(kernel::frontend()+","+kernel::bufferize(),pm)))
+          llvm::report_fatal_error("cannot construct CPU frontend");
+      });
+  PassPipelineRegistration<KernelHostOptions>("sodap-single-kernel-host","Single-kernel ESP host",
+      [](OpPassManager &pm,const KernelHostOptions &o) {
+        std::string pipeline="func.func(tosa-to-arith,tosa-to-tensor,tosa-to-linalg-named,tosa-to-linalg),"+
+          kernel::bufferize()+",sodap-launches-to-esp{host=forward_kernel profile="+
+          std::string(o.profile ? "true" : "false")+" dma-word-stride=2 dma-data-width="+std::to_string(o.dmaWidth)+
+          " invocations-file="+o.directory.getValue()+"/invocations.json argument-order-file="+o.directory.getValue()+"/argument_order.txt}";
+        if(failed(parsePassPipeline(pipeline,pm))) llvm::report_fatal_error("cannot construct kernel host pipeline");
+      });
+
 }
