@@ -1,6 +1,7 @@
 add_mlir_library(MLIRSODAPTosa
         JoinMultipleTiles.cpp
         TosaTransposes.cpp
+        GraphHost.cpp
         Pipelines.cpp
         OutlineAdditions.cpp
         OutlineConvolutions.cpp

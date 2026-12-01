@@ -225,4 +225,38 @@ def TosaOutlineConvolutions : Pass<"sodap-tosa-outline-convolutions", "::mlir::M
     "::mlir::func::FuncDialect", "::mlir::linalg::LinalgDialect"];
 }
 
+def TosaExtractHardware : Pass<"sodap-tosa-extract-hardware", "::mlir::ModuleOp"> {
+  let summary = "Retain only compiler-outlined hardware modules";
+  let description = [{
+    Used after source operator outlining when the host has already been lowered.
+    Remove the outer source functions and their model constants, retaining all
+    child modules marked sodap.tile. This is extraction, not hardware generation.
+  }];
+}
+
+def TosaGraphHost : Pass<"sodap-tosa-graph-host", "::mlir::ModuleOp"> {
+  let summary = "Lower a TOSA SSA graph to persistent ESP host entrypoints";
+  let description = [{
+    Externalize FP32 constants, allocate packed DRAM tensors from SSA lifetimes,
+    and lower supported tensor operations to typed synchronous launches or CPU
+    tensor operations. Emit init/run/close functions, parameters and manifests.
+    The source graph, including each accelerator operation, is preserved in
+    source.mlir for the hardware pipeline. This pass does not generate hardware.
+    Instance selection is a target configuration, independent of semantic family.
+  }];
+  let options = [
+    Option<"directory", "directory", "std::string", "\".\"", "Output directory for parameters and manifests">,
+    Option<"dmaWidth", "dma-width", "unsigned", "64", "Packed DMA transport width">,
+    Option<"convInstance", "conv-instance", "unsigned", "0", "Convolution device instance">,
+    Option<"addInstance", "add-instance", "unsigned", "0", "Addition device instance">,
+    Option<"gemmInstance", "gemm-instance", "unsigned", "0", "GEMM device instance">
+    ,Option<"convLanes", "conv-lanes", "unsigned", "64", "Default convolution MAC budget">
+    ,Option<"gemmLanes", "gemm-lanes", "unsigned", "0", "GEMM MAC budget; 0 selects 16 with convolution, otherwise 64">
+    ,Option<"addLanes", "add-lanes", "unsigned", "4", "Default addition lane budget">
+    ,Option<"plmBytes", "plm-bytes", "uint64_t", "327680", "Per-implementation local storage budget">
+  ];
+  let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::func::FuncDialect",
+    "::mlir::memref::MemRefDialect", "::mlir::tosa::TosaDialect"];
+}
+
 #endif // SODAP_TOSA_PASSES

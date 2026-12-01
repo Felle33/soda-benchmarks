@@ -351,6 +351,8 @@ def GenerateReusableOperator : Pass<"sodap-generate-reusable-operator", "::mlir:
 def ReusableGemmToESP : Pass<"sodap-reusable-gemm-to-esp", "::mlir::ModuleOp"> {
   let summary = "Bind a straight-line GEMM graph to one reusable ESP device";
   let options = [
+    Option<"report", "report", "std::string", "\"\"", "Optional JSON invocation and buffer manifest">,
+    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0", "Packed transport width, 0 selects legacy">,
     Option<"kernel", "kernel", "std::string", "\"forward_kernel\"", "Host function">,
     Option<"instance", "instance", "int64_t", "0", "Physical instance index">
   ];
@@ -385,6 +387,8 @@ def KernelToESPAccelerator : Pass<"sodap-kernel-to-esp-accelerator", "::mlir::Mo
            "Function to replace">,
     Option<"profile", "profile", "bool", /*default=*/"false",
            "Measure allocation, packing, execution and unpacking">,
+    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0",
+           "Packed transport width: 64/128/256/512; 0 selects the legacy ABI">,
     Option<"dmaWordStride", "dma-word-stride", "unsigned", /*default=*/"1",
            "32-bit words per shared-memory element (1 dense, 2 padded for DMA64)">
   ];
@@ -417,10 +421,16 @@ def LaunchesToESP : Pass<"sodap-launches-to-esp", "::mlir::ModuleOp"> {
     Operands must be f32 memrefs with static shapes and the identity layout.
   }];
   let options = [
+    Option<"argumentOrderFile", "argument-order-file", "std::string", "\"\"",
+           "Write the public argument order recorded by kernel outlining">,
+    Option<"invocationsFile", "invocations-file", "std::string", "\"\"",
+           "Export the same checked operator invocation graph used by host lowering">,
     Option<"host", "host", "std::string", /*default=*/"\"forward_kernel\"",
            "New name of the function holding the launches">,
     Option<"profile", "profile", "bool", /*default=*/"false",
            "Measure allocation, packing, execution and unpacking">,
+    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0",
+           "Packed transport width: 64/128/256/512; 0 selects the legacy ABI">,
     Option<"dmaWordStride", "dma-word-stride", "unsigned", /*default=*/"1",
            "32-bit words per shared-memory element (1 dense, 2 padded for DMA64)">
   ];
@@ -457,6 +467,8 @@ def OrderKernelArguments : Pass<"sodap-order-kernel-arguments", "::mlir::ModuleO
     or with async dependencies. The soda ops are matched by name: the plugin
     doesn't link the soda dialect.
   }];
+  let options = [Option<"argumentOrderFile", "argument-order-file", "std::string", "\"\"",
+                       "Write the checked original caller argument numbers">];
 }
 
 def LinalgBatchMatmulToESP : Pass<"sodap-linalg-batch-matmul-to-esp", "::mlir::ModuleOp"> {
