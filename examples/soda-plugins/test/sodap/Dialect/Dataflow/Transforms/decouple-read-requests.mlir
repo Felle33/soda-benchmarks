@@ -1,4 +1,4 @@
-// RUN: mlir-opt %s --load-dialect-plugin=%sodap_libs/SODAPlugin%shlibext --load-pass-plugin=%sodap_libs/SODAPlugin%shlibext --pass-pipeline="builtin.module(sodap-dataflow-copy-to-dma{top-func=top},func.func(sodap-dataflow-outstanding-load),canonicalize)" -split-input-file -verify-diagnostics | FileCheck %s
+// RUN: mlir-opt %s --load-dialect-plugin=%sodap_libs/SODAPlugin%shlibext --load-pass-plugin=%sodap_libs/SODAPlugin%shlibext --pass-pipeline="builtin.module(sodap-dataflow-copy-to-dma{top-func=top},func.func(sodap-dataflow-decouple-read-requests),canonicalize)" -split-input-file -verify-diagnostics | FileCheck %s
 
 // The load task of a 4x4 tile of A per (i, k), after copy-to-dma: a request
 // per row r, then the row's data, then the ping-pong token. The requests go
@@ -10,7 +10,7 @@
 // CHECK-SAME: (%[[RQ:[^:]*]]: !dataflow.stream<i64, 4>, %[[RD:[^:]*]]: !dataflow.stream<i32, 1>
 // CHECK: %[[TOKEN:.*]] = dataflow.stream
 // CHECK: %[[ADMITTED:.*]] = dataflow.stream {{.*}} : <i64, 1>
-// CHECK: dataflow.task attributes {outstanding_load} {
+// CHECK: dataflow.task attributes {read_requests} {
 // CHECK:   scf.for
 // CHECK:     scf.for
 // CHECK:       scf.for
@@ -66,7 +66,7 @@ func.func @top(%A: memref<8x12xf32>, %C: memref<8x16xf32>) {
 
 // No load task: nothing to do.
 // CHECK-LABEL: func.func @top
-// CHECK-NOT: outstanding_load
+// CHECK-NOT: read_requests
 func.func @top(%x: memref<4xf32>) {
   dataflow.dispatch {
     dataflow.task {

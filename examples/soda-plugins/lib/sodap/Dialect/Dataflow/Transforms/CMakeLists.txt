@@ -3,9 +3,11 @@ add_mlir_dialect_library(MLIRSODAPDataflowTransforms
         CopyToDMA.cpp
         LoadStore.cpp
         MergeTasks.cpp
-        OutstandingLoad.cpp
+        DecoupleReadRequests.cpp
         PingPong.cpp
         Schedule.cpp
+        GuardReads.cpp
+  Tails.cpp
         ReportLCSCost.cpp
         InferTopInterface.cpp
         NodesToFunc.cpp

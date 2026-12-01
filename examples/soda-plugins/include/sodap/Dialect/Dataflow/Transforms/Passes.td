@@ -147,6 +147,64 @@ def Schedule :
   ];
 }
 
+def GuardReads :
+    Pass<"sodap-dataflow-guard-reads", "::mlir::func::FuncOp"> {
+  let summary = "Read an argument only when a scalar argument isn't 0";
+  let description = [{
+    An argument with `sodap.read_unless_zero = i` is read only when the f32
+    argument `i` isn't 0: GEMM's C, read only when beta isn't 0
+    (`sodap-join-multiple-tiles`), as the measured engine's
+    `hasC = beta UNE 0`. Each `memref.copy` out of the argument, or out of a
+    subview of it, runs under `scf.if (arith.cmpf une, %i, 0.0)`; a NaN
+    reads. The compute must not need what it doesn't read: GEMM's body
+    selects `alpha * A.B` when beta is 0. Run before `sodap-dataflow-tails`,
+    which cuts the guarded copies, and their padding, inside the `scf.if`.
+  }];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::scf::SCFDialect"
+  ];
+}
+
+def Tails :
+    Pass<"sodap-dataflow-tails", "::mlir::func::FuncOp"> {
+  let summary = "Cut the tiles of run-time shapes to the part inside them";
+  let description = [{
+    A tile from `sodap-join-multiple-tiles` has its shapes as arguments
+    (`sodap.dims`), and `transform.sodap.tile_and_fuse` gives it tile sizes
+    that need not divide them: the tasks walk static tiles, and the last tile
+    of a range reaches past it. Run after `sodap-dataflow-ping-pong` (or the
+    serial schedule), on each `memref.copy` between a static, unit-stride
+    tile of an argument with a dynamic shape and a local buffer:
+
+    - the copy moves the part of the tile inside the argument:
+      `min(size, dim - offset)` along each dynamic dim, to or from the start
+      of the local tile. `sodap-dataflow-copy-to-dma` then requests rows of
+      that length;
+    - before a copy in (a load), the local tile is filled with zeros when
+      some part is smaller than its size, and only then: a whole tile pays
+      nothing. The compute tasks stay on whole static tiles; the zeros add
+      nothing to a contraction, and the rows and columns past the argument
+      are never stored.
+
+    A store copies its part out without padding. Arguments with a static
+    shape (`LCS_TILES=kernel`) are left alone.
+
+    `zero-fill=false` omits the padding. It is only valid when every consumer
+    of the local tile reads exactly the part that was loaded, as the pointwise
+    backend does (`sodap-register-block-pointwise` guards each lane with the
+    run-time extent); a contraction on whole static tiles needs the zeros.
+  }];
+  let options = [Option<"zeroFill", "zero-fill", "bool", "true",
+      "Fill a local tile with zeros before a partial load">];
+  let dependentDialects = [
+    "::mlir::arith::ArithDialect",
+    "::mlir::linalg::LinalgDialect",
+    "::mlir::memref::MemRefDialect",
+    "::mlir::scf::SCFDialect"
+  ];
+}
+
 def PingPong :
     Pass<"sodap-dataflow-ping-pong", "::mlir::func::FuncOp"> {
   let summary = "Synchronise the tasks of a dispatch with ping-pong buffers";
@@ -190,22 +248,22 @@ def PingPong :
   ];
 }
 
-def OutstandingLoad :
-    Pass<"sodap-dataflow-outstanding-load", "::mlir::func::FuncOp"> {
+def DecoupleReadRequests :
+    Pass<"sodap-dataflow-decouple-read-requests", "::mlir::func::FuncOp"> {
   let summary = "Issue the read requests of the load task from a task of their own";
   let description = [{
     Works on the top `sodap-dataflow-copy-to-dma` leaves, whose first argument
     is the read-request stream of the DMA. The load task (the `dataflow.task`
     with the `load` attribute) sends a request per row and then reads the row,
     so a request waits for the data of the previous one. A new task, with the
-    `outstanding_load` attribute, takes the requests through a depth-one
+    `read_requests` attribute, takes the requests through a depth-one
     descriptor stream supplied by the receiver. The DMA command payload
     depends on a blocking descriptor read; it cannot issue speculatively
     while the receiver is blocked publishing a previous tile. The existing
     tile memories receive the payload; no new payload buffer is allocated.
 
-    This conservative admission policy keeps one row transaction at a time.
-    The pass name is retained for pipeline compatibility; unrestricted
+    This admission policy keeps one row transaction at a time: the request is
+    decoupled from the data, but requests are not issued ahead. Unrestricted
     read-ahead is unsafe with a serialized read/write DMA socket.
 
     Run `canonicalize` afterwards: it drops the loops left empty in the new
@@ -226,7 +284,7 @@ def OutstandingLoad :
     }
     // becomes, after canonicalize
     %admitted = dataflow.stream {depth = 1 : i32} : <i64, 1>
-    dataflow.task attributes {outstanding_load} {
+    dataflow.task attributes {read_requests} {
       scf.for %r = %c0 to %c4 step %c1 {
         %req = dataflow.stream_read %admitted : (!dataflow.stream<i64, 1>) -> i64
         dataflow.stream_write %rq, %req {sodap.dma_ordered} : <i64, 4>, i64
@@ -394,8 +452,12 @@ def CopyToDMA :
   let options = [
     Option<"topFunc", "top-func", "std::string", /*default=*/"",
            "Top function of the design (default: the module's name)">,
+    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0",
+           "Packed transport width: 64/128/256/512; 0 selects the legacy ABI">,
     Option<"wordStride", "dma-word-stride", "unsigned", /*default=*/"1",
-           "32-bit words per shared-memory element; must match host lowering">
+           "32-bit words per shared-memory element; must match host lowering">,
+    Option<"mergeWindowRuns", "merge-window-runs", "bool", "true",
+           "Merge physically contiguous runs within a logical convolution window tile">
   ];
   let dependentDialects = [
     "::mlir::sodap::dataflow::DataflowDialect",
@@ -434,6 +496,7 @@ def BindDims : Pass<"sodap-dataflow-bind-dims", "::mlir::func::FuncOp"> {
 def ReportLCSCost : Pass<"sodap-dataflow-report-cost", "::mlir::ModuleOp"> {
   let summary = "Report static DMA work and allocated storage after LCS scheduling";
   let options = [
+    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0", "Packed transport accounting; 0 retains legacy only">,
     Option<"file", "file", "std::string", "\"schedule_cost.json\"", "JSON output" >,
     Option<"requestCycles", "request-cycles", "int64_t", "64", "Cost per row request">,
     Option<"wordCycles", "word-cycles", "int64_t", "1", "Cost per transferred 32-bit word">,

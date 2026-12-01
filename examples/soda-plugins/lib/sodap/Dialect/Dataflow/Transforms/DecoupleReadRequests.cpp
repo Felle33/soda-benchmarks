@@ -1,4 +1,4 @@
-//===- OutstandingLoad.cpp - The read requests in a task of their own -----===//
+//===- DecoupleReadRequests.cpp - Read requests in a task of their own --===//
 //
 // This file is licensed under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -25,7 +25,7 @@
 namespace mlir {
 namespace sodap {
 namespace dataflow {
-#define GEN_PASS_DEF_OUTSTANDINGLOAD
+#define GEN_PASS_DEF_DECOUPLEREADREQUESTS
 #include "sodap/Dialect/Dataflow/Transforms/Passes.h.inc"
 } // namespace dataflow
 } // namespace sodap
@@ -35,10 +35,12 @@ using namespace mlir;
 using namespace mlir::sodap::dataflow;
 
 namespace {
-struct OutstandingLoad
-    : public mlir::sodap::dataflow::impl::OutstandingLoadBase<OutstandingLoad> {
+struct DecoupleReadRequests
+    : public mlir::sodap::dataflow::impl::DecoupleReadRequestsBase<DecoupleReadRequests> {
   void runOnOperation() override {
     func::FuncOp func = getOperation();
+    // The packed boundary broker already owns/admit-orders all physical DMA.
+    if (func->hasAttr("sodap.dma_broker")) return;
     SmallVector<TaskOp> loads;
     func.walk([&](TaskOp task) {
       if (task->hasAttr("load"))
@@ -70,7 +72,7 @@ struct OutstandingLoad
         load.getLoc(), StreamType::get(func.getContext(), builder.getI64Type(), 1));
     auto issue = cast<TaskOp>(builder.clone(*load));
     issue->removeAttr("load");
-    issue->setAttr("outstanding_load", builder.getUnitAttr());
+    issue->setAttr("read_requests", builder.getUnitAttr());
     issue.walk([&](StreamWriteOp write) {
       if (!isRequest(write))
         return;
