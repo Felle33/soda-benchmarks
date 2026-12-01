@@ -9,18 +9,18 @@ benchmark needs its own generated IP and matching ESP SoC/bitstream.
 See [the local LCS validation report](ESPLCSValidation.md) for the tested MINI
 subset, remaining failures and the distinction between component and SoC tests.
 
-An opt-in [reusable GEMM path](ESPReusableOperators.md) now separates parameter
-isolation, device binding, and shared buffer lifetimes from hardware tiling.
-Set `LCS_REUSABLE_GEMM=true LCS_DMA_WORD_STRIDE=2` to use it for supported
-matmul graphs. The `gemmreuse` validation app invokes one accelerator twice.
-See its [build and simulation instructions](../examples/esp-validation/reusable-gemm/README.md).
-The default generated backend described below retains fixed shapes and offsets.
+`sb-cli init --esp_mode reusable` selects the reusable mode instead: one
+run-time-configurable engine per operator family and a host that invokes them.
+[ESPFlow.md](ESPFlow.md) is the guide to both modes, their options and the Make
+variables; [ESPReusableOperators.md](ESPReusableOperators.md) records the design
+of the invocation mechanism. The default mode described below retains fixed
+shapes and offsets.
 
 ```sh
 sb-cli init --benchmark_name gemm --dataset MINI --dtype float32 \
   --flow transformed --backend esp --stage object \
   --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_lcs
-make -C benches/experiments/gemm_lcs LCS_PROFILE=true LCS_DMA_WORD_STRIDE=2 object cpu-baseline-object
+make -C benches/experiments/gemm_lcs LCS_PROFILE=true object cpu-baseline-object
 ```
 
 The container needs the plugin built and `MLIR_PLUGIN_PATH`/`SODAP_DIR` set as
@@ -59,14 +59,9 @@ configuration. Comparing just region 2 against the CPU excludes offload overhead
 Native runs report nanoseconds; RISC-V runs report cycles. Native times are not
 FPGA speedup measurements. Changing `LCS_PROFILE` rebuilds the generated hosts.
 
-`LCS_DMA_WORD_STRIDE=2` is an optional initial DMA64-compatible layout: each
-32-bit value occupies the low word of its own 64-bit slot. The compiler doubles
-addresses and request lengths, discards read padding and supplies zero write
-padding. The host uses the matching strided copy helpers. This doubles tensor
-storage and transfer traffic and is a functional starting point, not a bandwidth
-optimization. The default, `LCS_DMA_WORD_STRIDE=1`, retains dense storage. Both
-pipelines receive the same option, and changing it rebuilds their artifacts.
-Never mix a host and accelerator generated with different layout settings.
+The DMA layout is the packed 64-bit one: two 32-bit values per beat, with
+beat-aligned row strides. The host and the accelerator are generated together
+with the same layout. Never mix a host and an accelerator from different runs.
 
 The host conservatively copies all arguments in, including outputs, before
 launch. This preserves read/write arguments and untouched portions of partial

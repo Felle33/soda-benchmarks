@@ -2,30 +2,23 @@
 # Scaffold and build every PolyBench kernel for one dataset, then print which
 # ones built. Run it in the devcontainer.
 #
-# Usage: scripts/run_polybench.sh [--sequential] <dataset> [backend] [stage]
-#   --sequential  also build the sequential ablation (LCS_SEQUENTIAL=true, see
-#                 tosa_to_lcs.sh): no dataflow, whole buffers, small datasets only
+# Usage: scripts/run_polybench.sh <dataset> [backend] [stage]
 #   dataset       TEST, MINI, SMALL, MEDIUM, LARGE or EXTRALARGE
 #   backend       default esp
 #   stage         default llvm
 #
 # Each kernel gets benches/experiments/<kernel>-<dataset>-<backend>-<stage>.
 # An experiment that already exists is rebuilt rather than scaffolded again.
-# Each run builds in output/esp, then moves it to output/esp_outstanding_loads_
-# {true,false} or output/esp_sequential; a second run moves that back first, so
-# make only redoes what is stale. The make output of each run goes to make.log
+# Each kernel is built with both schedules (LCS_SCHEDULE, see docs/ESPFlow.md).
+# Each run builds in output/esp, then moves it to output/esp_overlap or
+# output/esp_serial_tasks; a second run moves that back first, so make only
+# redoes what is stale. The make output of each run goes to make.log
 # in its experiment directory.
 
 set -u -o pipefail
 
-SEQUENTIAL=false
-if [ "${1:-}" = --sequential ]; then
-  SEQUENTIAL=true
-  shift
-fi
-
 if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
-  echo "Usage: $0 [--sequential] <dataset> [backend] [stage]" >&2
+  echo "Usage: $0 <dataset> [backend] [stage]" >&2
   exit 1
 fi
 
@@ -39,6 +32,11 @@ EXPERIMENTS="$REPO_DIR/benches/experiments"
 
 KERNELS=$($PIXI sb-cli list | awk '{print $1}')
 [ -n "$KERNELS" ] || { echo "sb-cli list returned no kernels" >&2; exit 1; }
+
+# Catalog kernels the esp backend does not lower (docs/ESPFlow.md, "Known limitations"). They are skipped and
+# listed, so that a failure in the summary is a regression. RUN_POLYBENCH_ALL=1 builds them anyway.
+ESP_UNSUPPORTED="bicg gemmreuse gemver mvt"
+SKIPPED=()
 
 # Build $DIR with the environment "$@" into output/$1.
 build() {
@@ -54,14 +52,17 @@ build() {
 }
 
 PASSED=()
-PASSED_OUTSTANDING=()
-PASSED_SEQUENTIAL=()
+PASSED_SERIAL=()
 FAILED=()
-FAILED_OUTSTANDING=()
-FAILED_SEQUENTIAL=()
+FAILED_SERIAL=()
 for KERNEL in $KERNELS; do
   NAME="$KERNEL-$DATASET-$BACKEND-$STAGE"
   DIR="$EXPERIMENTS/$NAME"
+  if [ "$BACKEND" = esp ] && [ "${RUN_POLYBENCH_ALL:-0}" != 1 ] && [[ " $ESP_UNSUPPORTED " == *" $KERNEL "* ]]; then
+    echo "=== $NAME: skipped, not supported by the esp backend"
+    SKIPPED+=("$KERNEL")
+    continue
+  fi
   echo "=== $NAME"
 
   if [ ! -e "$DIR" ] && ! $PIXI sb-cli init --benchmark_name "$KERNEL" \
@@ -71,38 +72,27 @@ for KERNEL in $KERNELS; do
     continue
   fi
 
-  echo "===   Running LCS_OUTSTANDING_LOADS=true"
-  if build esp_outstanding_loads_true LCS_OUTSTANDING_LOADS=true; then
-    PASSED_OUTSTANDING+=("$KERNEL")
-  else
-    FAILED_OUTSTANDING+=("$KERNEL")
-  fi
-
-  echo "===   Running LCS_OUTSTANDING_LOADS=false"
-  if build esp_outstanding_loads_false LCS_OUTSTANDING_LOADS=false; then
+  echo "===   Running LCS_SCHEDULE=overlap"
+  if build esp_overlap LCS_SCHEDULE=overlap; then
     PASSED+=("$KERNEL")
   else
     FAILED+=("$KERNEL")
   fi
 
-  [ "$SEQUENTIAL" = true ] || continue
-  echo "===   Running LCS_SEQUENTIAL=true"
-  if build esp_sequential LCS_SEQUENTIAL=true LCS_OUTSTANDING_LOADS=false; then
-    PASSED_SEQUENTIAL+=("$KERNEL")
+  echo "===   Running LCS_SCHEDULE=serial-tasks"
+  if build esp_serial_tasks LCS_SCHEDULE=serial-tasks; then
+    PASSED_SERIAL+=("$KERNEL")
   else
-    FAILED_SEQUENTIAL+=("$KERNEL")
+    FAILED_SERIAL+=("$KERNEL")
   fi
 done
 
 echo
-echo "Passed (${#PASSED[@]}): ${PASSED[*]:-}"
-echo "Failed (${#FAILED[@]}): ${FAILED[*]:-}"
+echo "Passed overlap (${#PASSED[@]}): ${PASSED[*]:-}"
+echo "Failed overlap (${#FAILED[@]}): ${FAILED[*]:-}"
 echo
-echo "Passed outstanding (${#PASSED_OUTSTANDING[@]}): ${PASSED_OUTSTANDING[*]:-}"
-echo "Failed outstanding (${#FAILED_OUTSTANDING[@]}): ${FAILED_OUTSTANDING[*]:-}"
-if [ "$SEQUENTIAL" = true ]; then
-  echo
-  echo "Passed sequential (${#PASSED_SEQUENTIAL[@]}): ${PASSED_SEQUENTIAL[*]:-}"
-  echo "Failed sequential (${#FAILED_SEQUENTIAL[@]}): ${FAILED_SEQUENTIAL[*]:-}"
-fi
-[ "${#FAILED[@]}" -eq 0 ]
+echo "Passed serial-tasks (${#PASSED_SERIAL[@]}): ${PASSED_SERIAL[*]:-}"
+echo "Failed serial-tasks (${#FAILED_SERIAL[@]}): ${FAILED_SERIAL[*]:-}"
+echo
+echo "Skipped, not supported by the esp backend (${#SKIPPED[@]}): ${SKIPPED[*]:-}"
+[ "${#FAILED[@]}" -eq 0 ] && [ "${#FAILED_SERIAL[@]}" -eq 0 ]

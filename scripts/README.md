@@ -35,7 +35,7 @@ See [docs/ESPBackend.md](../docs/ESPBackend.md) for the cpu and esp ones.
 * [ll_to_verilog.sh](ll_to_verilog.sh) - Synthesizes `<input.ll>` with Bambu (`--backend bambu`).
 * [ll_to_binary.sh](ll_to_binary.sh) - Links `<input.ll>` into a native executable (`--backend cpu`).
 * [ll_to_riscv.sh](ll_to_riscv.sh) - Cross-compiles `<input.ll>` for an ESP SoC's RISC-V core and stages a baremetal application (`--backend esp`).
-* [link_esp_app.sh](link_esp_app.sh) - Finishes that application's link inside an ESP checkout.
+* [link_esp_app.sh](link_esp_app.sh) - Links that application for a configured ESP SoC (`ESP_ROOT=<esp>/socs/<board>`).
 * [kernel_arg_order.sh](kernel_arg_order.sh) - Prints the order `-soda-outline-bambu-code` gave `forward_kernel`'s parameters, which is not the order `@forward` declares them in.
 * [esp_gemm_demo.sh](esp_gemm_demo.sh) - Runs all three of the above configurations on PolyBench gemm.
 

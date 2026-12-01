@@ -190,7 +190,7 @@ two, or ten devices is a subsequent optimization.
 
 | Component | Implementation |
 | --- | --- |
-| [Frontend pipeline](../scripts/tosa_to_reusable_gemm.sh) | Bufferize and preserve individual matmuls; generate host and hardware separately |
+| Frontend pipeline | Bufferize and preserve individual matmuls; generate host and hardware separately. The original driver script was retired; [`scripts/reusable_nn`](../scripts/reusable_nn) invokes these passes, and [`docs/ESPFlow.md`](ESPFlow.md) describes the current reusable mode |
 | [Host isolation](../examples/soda-plugins/lib/sodap/Conversion/LinalgToESPRuntime/ReusableGemmToESP.cpp) | Emit an explicit instance handle, shared arena lifetime, and one attributed call per matmul; no tile options |
 | [Hardware generation](../examples/soda-plugins/lib/sodap/Conversion/LinalgToESPRuntime/GenerateReusableGemm.cpp) | Generate runtime loop bounds and DMA addresses, fixed local tiles, and bounds handling for tails |
 | [Runtime](../examples/soda-plugins/lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp) | Validate descriptors, encode configuration, launch and acknowledge sequential invocations on one instance |

@@ -10,13 +10,11 @@
 #      target triple, so the target is chosen entirely by the flags below.
 #   2. An esp-app/ directory is written beside the object holding the driver, the
 #      generated test data, the ESP runtime sources and a bare-metal Makefile.
-#      For the validated ESP revision, place it under
-#      <esp>/soft/common/apps/baremetal/ and build from the SoC directory.
-#      See docs/ESPValidation.md for the required ESP environment.
+#      link_esp_app.sh builds it for a configured ESP SoC.
 #
 # The final link is not attempted here. It needs ESP's own headers
 # (esp_accelerator.h, esp_probe.h), its baremetal support library and a RISC-V
-# sysroot, none of which are in this container -- see esp-app/README.md.
+# toolchain: link_esp_app.sh does it for a configured SoC (docs/ESPFlow.md).
 
 set -e -o pipefail
 
@@ -72,27 +70,42 @@ else
   echo "  --emit-testdata output/testdata.h)" >&2
 fi
 
-for f in lib/sodap/ExecutionEngine/EspRuntime.cpp \
-         include/sodap/ExecutionEngine/ESPRuntime.h \
-         lib/sodap/ExecutionEngine/esp_prof.c \
-         include/sodap/ExecutionEngine/esp_prof.h; do
-  if [ -f "$SODAP_DIR/$f" ]; then
-    # esp-app/ is flat, so the in-tree include path becomes a bare filename.
-    sed 's|#include "sodap/ExecutionEngine/|#include "|' \
-      "$SODAP_DIR/$f" > "$APP_DIR/$(basename $f)"
-  else
-    echo "[ll_to_riscv] WARNING: $SODAP_DIR/$f not found; esp-app/ is missing the runtime" >&2
-  fi
-done
+# esp-app/ is flat. Every runtime file a staged file includes is staged too, transitively, and its include is
+# rewritten to the bare file name, so the list below names only the sources and the public headers. A quoted
+# include is resolved as the preprocessor resolves it: relative to the including file first, then against the
+# include directory of the plugin (which is how "sodap/ExecutionEngine/X.h" is found). Includes that resolve to
+# nothing in the plugin tree (testdata.h, the headers of ESP) are left as they are.
+stage_runtime() {
+  python3 - "$SODAP_DIR" "$APP_DIR" "$@" <<'PY'
+import re, sys
+from pathlib import Path
+root, app, staged = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), {}
+include = re.compile(r'^([ \t]*#[ \t]*include[ \t]*")([^"]+)(")', re.M)
+def stage(path):
+    path = path.resolve()
+    if staged.get(path.name) == path: return
+    if path.name in staged:
+        sys.exit(f"[ll_to_riscv] ERROR: two runtime files are named {path.name} ({staged[path.name]} and {path}); esp-app/ is flat")
+    staged[path.name] = path
+    def flatten(match):
+        for candidate in (path.parent/match.group(2), root/'include'/match.group(2)):
+            if candidate.is_file() and root in candidate.resolve().parents:
+                stage(candidate); return match.group(1) + candidate.name + match.group(3)
+        return match.group(0)
+    (app/path.name).write_text(include.sub(flatten, path.read_text()))
+for name in sys.argv[3:]:
+    if not (root/name).is_file():
+        sys.exit(f"[ll_to_riscv] ERROR: {root/name} not found; esp-app/ would not build")
+    stage(root/name)
+PY
+}
+stage_runtime lib/sodap/ExecutionEngine/EspRuntime.cpp include/sodap/ExecutionEngine/ESPRuntime.h \
+  lib/sodap/ExecutionEngine/esp_prof.c include/sodap/ExecutionEngine/esp_prof.h
 
 reusable_gemm=0
 if grep -q '@esp_gemm_open' "$INPUT_LL"; then
   reusable_gemm=1
-  for f in lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp \
-           include/sodap/ExecutionEngine/ReusableGemmABI.h; do
-    sed 's|#include "sodap/ExecutionEngine/|#include "|' \
-      "$SODAP_DIR/$f" > "$APP_DIR/$(basename "$f")"
-  done
+  stage_runtime lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp
 fi
 
 cat > "$APP_DIR/Makefile" <<MAKEFILE
@@ -148,18 +161,32 @@ CXX      := \$(CROSS_COMPILE)g++
 # Reuse the C flags so the ABI matches exactly, minus the C-only dialect flag.
 CXXFLAGS := \$(filter-out -std=gnu99,\$(CFLAGS)) -fno-exceptions -fno-rtti
 
-\$(BUILD_PATH)/EspRuntime.o: EspRuntime.cpp ESPRuntime.h
+# Every staged header: the runtime's own headers include each other.
+\$(BUILD_PATH)/EspRuntime.o: EspRuntime.cpp \$(wildcard *.h)
 	\$(CXX) \$(CXXFLAGS) -c \$< -o \$@
 
+# kernel.o is linked without its .riscv.attributes section: Clang records the ISA with extension names
+# (zicsr, zmmul) that the GNU linker of older ESP toolchains (binutils of GCC 8) rejects when it merges the
+# attributes. The ABI is in the ELF header flags, which the linker still checks.
+\$(BUILD_PATH)/kernel.o: kernel.o
+	\$(CROSS_COMPILE)objcopy --remove-section=.riscv.attributes \$< \$@
+
 OBJS += \$(BUILD_PATH)/EspRuntime.o
-OBJS += \$(CURDIR)/kernel.o
-\$(EXE): \$(BUILD_PATH)/EspRuntime.o
+OBJS += \$(BUILD_PATH)/kernel.o
+\$(EXE): \$(BUILD_PATH)/EspRuntime.o \$(BUILD_PATH)/kernel.o
+
+# link_esp_app.sh asks where the executable is instead of assuming a layout.
+.PHONY: soda-print-exe soda-print-bin
+soda-print-exe:
+	@echo \$(EXE)
+soda-print-bin:
+	@echo \$(BIN)
 MAKEFILE
 
 if [[ "$reusable_gemm" == 1 ]]; then
   cat >> "$APP_DIR/Makefile" <<'MAKEFILE'
 
-$(BUILD_PATH)/ReusableGemmRuntime.o: ReusableGemmRuntime.cpp ReusableGemmABI.h ESPRuntime.h
+$(BUILD_PATH)/ReusableGemmRuntime.o: ReusableGemmRuntime.cpp $(wildcard *.h)
 	$(CXX) $(CXXFLAGS) -std=c++17 -ffp-contract=off -c $< -o $@
 OBJS += $(BUILD_PATH)/ReusableGemmRuntime.o
 $(EXE): $(BUILD_PATH)/ReusableGemmRuntime.o
@@ -186,38 +213,18 @@ and the local ESP startup/linker patch used for the recorded board run.
 
 ## Building
 
-On the host, set \`ESP_ROOT\`, \`ESP_SOC_DIR\`, and \`CROSS_COMPILE\` to the
-matching ESP checkout, SoC directory and RISC-V toolchain prefix. From this
-staged directory, use a fresh application name/output to avoid a stale binary:
+\`scripts/link_esp_app.sh\` (the \`binary\` stage of the Make fragment) links this directory for one configured SoC:
 
 \`\`\`sh
-set -euo pipefail
-app_target="\$ESP_ROOT/soft/common/apps/baremetal/$APP_NAME"
-exe="\$ESP_SOC_DIR/soft-build/ariane/baremetal/$APP_NAME.exe"
-test ! -e "\$app_target"
-test ! -e "\$exe"
-cp -R . "\$app_target"
-make -C "\$ESP_SOC_DIR" $APP_NAME-baremetal CROSS_COMPILE="\$CROSS_COMPILE"
-test -s "\$exe"
-undefined_symbols=\$("\${CROSS_COMPILE}nm" --undefined-only "\$exe")
-test -z "\$undefined_symbols"
+ESP_ROOT=<esp>/socs/<board> SODAP_ESP_DEVICE_ID=<id> SODAP_ESP_DEVICE_NAME=<name> \
+  bash scripts/link_esp_app.sh <directory of this esp-app>/06_kernel_riscv.o <output>.riscv
 \`\`\`
 
-Do not use top-level ESP \`make -B\`: it can regenerate the SoC configuration
-from defaults and remove the accelerator mapping. Check the fresh executable:
-the outer make target was observed to hide a recursive build failure. The
-legacy \`--stage binary\` helper assumes a different ESP directory layout;
-the manual procedure above is the validated path for this checkout.
-
-\`EspRuntime.cpp\` includes \`<esp_accelerator.h>\` and \`<esp_probe.h>\`, which
-\`common_bare.mk\` puts on the include path. It probes for
-\`sld,ffn_sysc_catapult\` (device 0x074), so that accelerator has to be in the
-SoC configuration.
-
-The generated \`Makefile\` adds a local C++ rule for \`EspRuntime.cpp\` and puts
-\`kernel.o\` on the link line -- \`common_bare.mk\` does neither by itself. It
-was verified against ESP's \`common_bare.mk\` on a VC707; see the comments in
-the Makefile if your checkout's copy differs.
+It runs \`make\` here the way ESP's \`<app>-baremetal\` target does (\`common_bare.mk\`, the processor, the design
+path and the cache-line width of the SoC), with \`build/\` in this directory as the build directory, and checks
+that the executable has no undefined symbol. \`docs/ESPFlow.md\` (section "The binary stage") lists what
+\`ESP_ROOT\` must contain. The generated \`Makefile\` adds a C++ rule for the runtime and links \`kernel.o\` without
+its \`.riscv.attributes\` section; \`common_bare.mk\` does neither by itself.
 
 ## Running
 

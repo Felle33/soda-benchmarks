@@ -19,16 +19,16 @@ REPO=$(cd "$HERE/../.." && pwd)
 P=${MLIR_PLUGIN_PATH:-$REPO/examples/soda-plugins/build/lib/SODAPlugin.so}
 PLUGIN="--load-dialect-plugin=$P --load-pass-plugin=$P"
 STRIDE=$(sed -n 's/^dma_word_stride=//p' "$BUILD/layout.txt")
-OUTSTANDING_LOAD=
-grep -q '^outstanding_loads=true' "$BUILD/layout.txt" \
-  && OUTSTANDING_LOAD="func.func(sodap-dataflow-outstanding-load), canonicalize,"
+DECOUPLED_READS=
+grep -q '^decoupled_read_requests=true' "$BUILD/layout.txt" \
+  && DECOUPLED_READS="func.func(sodap-dataflow-decouple-read-requests), canonicalize,"
 mkdir -p "$2/tiles/forward_kernel"
 cd "$2"
 cp "$BUILD/tiles/forward_kernel/ac_channel_specializations.ll" tiles/forward_kernel/
 
 mlir-opt "$BUILD/dataflow.mlir" $PLUGIN --pass-pipeline="builtin.module(builtin.module(
     sodap-dataflow-copy-to-dma{dma-word-stride=$STRIDE},
-    $OUTSTANDING_LOAD
+    $DECOUPLED_READS
     func.func(sodap-dataflow-tasks-to-nodes),
     sodap-dataflow-nodes-to-func))" -o nodes.mlir
 if [ "$#" -eq 4 ]; then

@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Validate generated host + serial tile numerically and capture RTL vectors."""
+"""Validate the generated host numerically and capture RTL vectors.
+
+usage: capture.py <root> <fixture directory>. <root>/overlap holds the output of the single-kernel flow (either
+schedule: the host, its layout and the kernel before scheduling do not depend on it). The kernel is executed
+natively from bufferized.mlir, the tiled kernel before it is scheduled, in place of the accelerator.
+"""
 import ctypes, hashlib, json, math, os, re, subprocess, sys
 from pathlib import Path
 import numpy as np
@@ -7,11 +12,11 @@ root=Path(sys.argv[1]).resolve()
 fixture=Path(sys.argv[2]).resolve()
 repo=Path(__file__).resolve().parents[3]
 out=root/'capture';out.mkdir(exist_ok=True)
-serial=root/'nonoverlap';host=root/'overlap'
+host=root/'overlap';reference=host/'bufferized.mlir'
 plugin=os.environ['MLIR_PLUGIN_PATH']
 flags=['--load-dialect-plugin='+plugin,'--load-pass-plugin='+plugin]
 def run(args): subprocess.run(list(map(str,args)),check=True)
-lines=(serial/'dataflow.mlir').read_text().splitlines()
+lines=reference.read_text().splitlines()
 start=next(i for i,s in enumerate(lines) if s.startswith('  module @forward_kernel'))
 end=next(i for i in range(start+1,len(lines)) if lines[i]=='  }')
 kernel='\n'.join(s for s in lines[:start] if s.startswith('#'))+'\nmodule {\n'+'\n'.join(s[2:] for s in lines[start+1:end])+'\n}\n'
@@ -19,10 +24,15 @@ kernel=kernel.replace('@forward_kernel','@reference_tile')
 (out/'tile.mlir').write_text(kernel)
 signature=re.search(r'func.func @reference_tile\((.*?)\) \{',kernel)[1]
 shapes=re.findall(r'memref<((?:\d+x)*)f32>',signature)
+columns=[int(s.split('x')[-2]) if s else 1 for s in shapes]
+layout=dict(line.split('=',1) for line in (host/'layout.txt').read_text().splitlines())
+width=int(layout.get('dma_data_width',0))
 counts=[math.prod(int(n) for n in s.split('x') if n) for s in shapes]
 assert counts and len(counts)==signature.count('%arg')
 (out/'tile_signature.h').write_text('#include <cstddef>\nextern "C" void reference_tile('+','.join('float *' for _ in counts)+');\n'+
  'static const size_t tile_sizes[]={'+','.join(map(str,counts))+'};\n'+
+ 'static const size_t tile_columns[]={'+','.join(map(str,columns))+'};\n'+
+ f'#define PACKED_WIDTH {width}\n'+
  '#define CALL_REFERENCE_TILE(args) reference_tile('+','.join(f'args[{i}].data()' for i in range(len(counts)))+')\n')
 run(['mlir-opt',out/'tile.mlir',*flags,'--pass-pipeline=builtin.module(func.func(sodap-dataflow-tasks-to-nodes),sodap-dataflow-nodes-to-func,func.func(convert-linalg-to-loops),canonicalize)','-o',out/'tile_funcs.mlir'])
 run(['soda-opt',out/'tile_funcs.mlir','--lower-all-to-llvm=use-bare-ptr-memref-call-conv','--convert-func-to-llvm','--reconcile-unrealized-casts','-o',out/'tile_llvm.mlir'])
@@ -45,8 +55,8 @@ bad=~np.isfinite(arrays[-1])|(diff>spec['atol']+spec['rtol']*np.abs(gold.astype(
 assert all(np.array_equal(x,y) for x,y in zip(original,arrays[:-1])), 'Input overwritten'
 lib.capture_vectors.argtypes=[ctypes.c_char_p];lib.capture_vectors(str(out).encode())
 record={'status':'PASS' if not bad.any() else 'FAIL','errors':int(bad.sum()),'outputs':len(gold),
-        'max_absolute_error':float(diff.max()),'scope':'Actual host LLVM and serial scheduled tile executed natively; not RTL',
-        'files':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in [host/'05_kernel_riscv.ll',serial/'dataflow.mlir',fixture/'reference.bin',out/'tile.ll']}}
+        'max_absolute_error':float(diff.max()),'scope':'Actual host LLVM and the tiled kernel before scheduling executed natively; not RTL',
+        'files':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in [host/'05_kernel_riscv.ll',reference,fixture/'reference.bin',out/'tile.ll']}}
 (out/'result.json').write_text(json.dumps(record,indent=2)+'\n')
 print(record,flush=True)
 assert record['status']=='PASS'

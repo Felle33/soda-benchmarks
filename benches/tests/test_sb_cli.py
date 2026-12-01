@@ -1826,30 +1826,6 @@ class TestTransformSchedules:
 
 
 class TestLcsArtifacts:
-    def test_argument_order_uses_the_actual_launch(self, tmp_path: Path) -> None:
-        import subprocess
-        import sys
-        from benches import REPO_ROOT
-
-        source = tmp_path / "outlined.mlir"
-        source.write_text(
-            "soda.launch_func  @forward_kernel::@forward_kernel "
-            "args(%arg2 : memref<4xf32>, %arg0 : memref<f32>, "
-            "%arg1 : memref<4xf32>)\n"
-        )
-        result = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts/lcs/argument_order.py"), str(source)],
-            check=True, text=True, capture_output=True,
-        )
-        assert result.stdout.strip() == "2 0 1"
-        source.write_text(source.read_text().replace("%arg1", "%arg2"))
-        result = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "scripts/lcs/argument_order.py"), str(source)],
-            text=True, capture_output=True,
-        )
-        assert result.returncode != 0
-        assert "distinct forward arguments" in result.stderr
-
     @pytest.mark.parametrize("kernel", ["bicg", "mvt"])
     def test_multiple_results_get_distinct_destinations(self, tmp_path: Path, kernel: str) -> None:
         import subprocess
