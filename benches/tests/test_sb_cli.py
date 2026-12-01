@@ -6,6 +6,9 @@ Uses pytest tmp_path fixtures — no real synthesis runs or torch-mlir required.
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -36,6 +39,8 @@ def _run_scaffold(
     instrumentation: str = "none",
     builder: str = "make",
     default_ts: str = "simple",
+    esp_mode: str = "single-kernel",
+    esp_schedule: str | None = None,
 ) -> Path:
     """Run scaffold() with given args and return the experiment dir."""
     from sb_cli.flow import ExperimentConfig
@@ -54,8 +59,106 @@ def _run_scaffold(
         instrumentation=instrumentation,
         builder=builder,
         default_ts=default_ts,
+        esp_mode=esp_mode,
+        esp_schedule=esp_schedule,
     )
     return scaffold(config, output_dir, tmp_path)
+
+
+def _stand_in_plugin(exp_dir: Path) -> Path:
+    """Create empty files where the two plugin libraries would be; return the first."""
+    lib = exp_dir / "stand-in-plugin"
+    lib.mkdir(exist_ok=True)
+    for name in ("SODAPlugin.so", "SODATosaPlugin.so"):
+        (lib / name).touch()
+    return lib / "SODAPlugin.so"
+
+
+_PLUGIN_VARIABLES = ("MLIR_PLUGIN_PATH", "SODAP_TOSA_PLUGIN", "SODAP_LIB_DIR")
+_LCS_SIBLINGS = ("05_kernel_riscv.ll", "05_cpu_baseline.ll", "architecture.xml", "argument_order.txt",
+                 "host.mlir", "outlined.mlir", "layout.txt", "05_hw_acc.ll", "host.ll", "graph.json",
+                 "engines.tsv", "compilation.json", "parameters.bin", "host-riscv.o", "native.so")
+_LCS_OUTPUT = {
+    "single-kernel": "output/esp/baseline/05_hw_acc.ll",
+    "reusable": "output/esp/baseline/reusable/host.ll",
+}
+
+
+def _private_scripts(tmp_path: Path) -> Path:
+    """A copy of scripts/ with stand-in plugins where the Make fragment looks by default.
+
+    The fragment resolves the default plugin relative to SCRIPTS_DIR, so a copy
+    gives the tests a default location they may create and re-date files in.
+    """
+    from benches import REPO_ROOT
+
+    root = tmp_path / "checkout"
+    shutil.copytree(REPO_ROOT / "scripts", root / "scripts", symlinks=True)
+    lib = root / "build" / "plugin" / "lib"
+    lib.mkdir(parents=True)
+    for name in ("SODAPlugin.so", "SODATosaPlugin.so"):
+        (lib / name).touch()
+    return root / "scripts"
+
+
+def _regenerated_when_newer(exp_dir: Path, output: str, dependency: Path, *args: str,
+                            default_plugin: bool = False) -> tuple[bool, bool]:
+    """Whether make would rerun the lowering with `dependency` older, then newer, than the outputs.
+
+    The outputs are created empty; the TOSA input and the recorded options are
+    declared old (-o), so only the dependency can make the outputs stale.
+    """
+    target = exp_dir / output
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for sibling in _LCS_SIBLINGS:
+        (target.parent / sibling).touch()
+    old = ["-o", "output/01_tosa.mlir", "-o", "output/esp/lcs-options"]
+    now = target.stat().st_mtime
+    os.utime(dependency, (now - 100, now - 100))
+    fresh = _make_dry_run(exp_dir, *old, output, *args, default_plugin=default_plugin)
+    os.utime(dependency, (now + 100, now + 100))
+    stale = _make_dry_run(exp_dir, *old, output, *args, default_plugin=default_plugin)
+    return "tosa_to_lcs.sh" in fresh, "tosa_to_lcs.sh" in stale
+
+
+def _make_dry_run(exp_dir: Path, *args: str, env: dict[str, str] | None = None,
+                  default_plugin: bool = False) -> str:
+    """Return what `make -n` would run in a scaffolded experiment.
+
+    Nothing is built: make only prints the recipes, so this needs neither the
+    plugin nor torch-mlir. The plugin libraries are prerequisites of the lowering,
+    so two empty stand-ins take their place unless the caller names a plugin or
+    asks for the default resolution (`default_plugin`). An LCS_* variable or a
+    plugin variable of the calling shell would become a Make variable, so the
+    environment is cleaned of them first.
+    """
+    clean = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("LCS_") and k not in _PLUGIN_VARIABLES
+    }
+    clean.update(env or {})
+    if default_plugin:
+        pass
+    elif not any(a.startswith("MLIR_PLUGIN_PATH=") for a in args):
+        args = (*args, f"MLIR_PLUGIN_PATH={_stand_in_plugin(exp_dir)}")
+    result = subprocess.run(
+        ["make", "-n", *args],
+        cwd=exp_dir,
+        env=clean,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout
+
+
+def _lowering_command(dry_run: str) -> list[str]:
+    """Return the one tosa_to_lcs.sh command of a `make -n` output, as the shell splits it."""
+    lines = [line for line in dry_run.splitlines() if "tosa_to_lcs.sh" in line]
+    assert len(lines) == 1, dry_run
+    assert not lines[0].lstrip().startswith("LCS_"), lines[0]
+    return shlex.split(lines[0])
 
 
 def _load_sc_flow(exp_dir: Path) -> dict:
@@ -192,7 +295,7 @@ class TestCpuAndEspBackends:
             ("cpu", "simulation", "$(ODIR)/cpu/{flow}/07_results.txt"),
             ("esp", "llvm", "$(ODIR)/esp/{flow}/05_kernel_riscv.ll $(ODIR)/esp/{flow}/05_hw_acc.ll"),
             ("esp", "object", "$(ODIR)/esp/{flow}/06_kernel_riscv.o $(ODIR)/esp/{flow}/06_verilog.v"),
-            ("esp", "binary", "$(ODIR)/esp/{flow}/07_kernel.riscv"),
+            ("esp", "binary", "$(ODIR)/esp/{flow}/07_kernel.riscv $(ODIR)/esp/{flow}/07_kernel.bin"),
             ("esp", "verilog", "$(ODIR)/esp/{flow}/06_verilog.v"),
         ],
     )
@@ -296,6 +399,574 @@ class TestCpuAndEspBackends:
         exp_dir = _run_scaffold(base, output_dir="named_exp")
 
         assert "ESP_APP_NAME?=named_exp" in (exp_dir / "Makefile").read_text()
+
+
+# ---------------------------------------------------------------------------
+# The esp backend: modes, schedules, and the options make passes on
+# ---------------------------------------------------------------------------
+
+_needs_make = pytest.mark.skipif(shutil.which("make") is None, reason="needs make")
+
+
+class TestEspModes:
+    @pytest.mark.parametrize("flow", ["baseline", "optimized", "transformed"])
+    @pytest.mark.parametrize(
+        ("stage", "expected"),
+        [
+            (
+                "llvm",
+                " ".join(
+                    "$(ODIR)/esp/{flow}/reusable/" + name
+                    for name in ("host.ll", "graph.json", "parameters.bin", "host-riscv.o", "native.so")
+                ),
+            ),
+            ("verilog", "$(ODIR)/esp/{flow}/reusable/06_verilog.txt"),
+        ],
+    )
+    def test_reusable_target_paths(self, flow: str, stage: str, expected: str) -> None:
+        """Each reusable-mode target resolves to the path its mkinc rule builds."""
+        from sb_cli.flow import resolve_target
+
+        got = resolve_target(
+            flow, "esp", stage, device="nangate45", esp_mode="reusable"
+        )
+        assert got == expected.format(flow=flow)
+
+    @pytest.mark.parametrize("stage", ["object", "binary", "simulation", "gds"])
+    def test_reusable_mode_rejects_other_stages(self, stage: str) -> None:
+        """The reusable mode stops at verilog, and the error says so."""
+        from sb_cli.flow import _supported_stages, resolve_target
+
+        with pytest.raises(ValueError, match="in reusable mode does not support"):
+            resolve_target(
+                "baseline", "esp", stage, device="nangate45", esp_mode="reusable"
+            )
+
+        assert _supported_stages("esp", "reusable") == ["llvm", "verilog"]
+
+    def test_unknown_mode_raises(self) -> None:
+        from sb_cli.flow import resolve_target
+
+        with pytest.raises(ValueError, match="Unknown esp mode"):
+            resolve_target(
+                "baseline", "esp", "llvm", device="nangate45", esp_mode="network"
+            )
+
+    def test_mode_only_changes_the_esp_backend(self) -> None:
+        """The other backends resolve to the same path whatever the mode says."""
+        from sb_cli.flow import resolve_target
+
+        for backend, stage in (("bambu", "verilog"), ("cpu", "binary")):
+            assert resolve_target(
+                "baseline", backend, stage, device="nangate45", esp_mode="reusable"
+            ) == resolve_target("baseline", backend, stage, device="nangate45")
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{"esp_mode": "reusable"}, {"esp_schedule": "serial-tasks"}],
+    )
+    def test_esp_options_need_the_esp_backend(
+        self, tmp_path: Path, kwargs: dict[str, str]
+    ) -> None:
+        """An esp option on another backend is a usage error, not a silent no-op."""
+        base = _make_base_dir(tmp_path)
+
+        with pytest.raises(ValueError, match="need --backend esp"):
+            _run_scaffold(base, output_dir="not_esp", backend="bambu", **kwargs)
+
+        assert not list((base / "experiments").iterdir())
+
+    def test_makefile_carries_the_schedule(self, tmp_path: Path) -> None:
+        """--esp_schedule lands in LCS_SCHEDULE; without it the variable is empty."""
+        base = _make_base_dir(tmp_path)
+        default = _run_scaffold(base, output_dir="d", backend="esp", stage="llvm")
+        serial = _run_scaffold(
+            base,
+            output_dir="s",
+            backend="esp",
+            stage="llvm",
+            esp_schedule="serial-tasks",
+        )
+
+        assert "LCS_SCHEDULE?=\n" in (default / "Makefile").read_text()
+        assert "LCS_SCHEDULE?=serial-tasks\n" in (serial / "Makefile").read_text()
+
+    @_needs_make
+    @pytest.mark.parametrize(
+        ("esp_mode", "directory", "targets"),
+        [
+            ("single-kernel", "output/esp/baseline", ["05_kernel_riscv.ll", "05_hw_acc.ll"]),
+            (
+                "reusable",
+                "output/esp/baseline/reusable",
+                ["host.ll", "graph.json", "parameters.bin", "host-riscv.o", "native.so"],
+            ),
+        ],
+    )
+    def test_make_passes_the_mode_as_an_option(
+        self, tmp_path: Path, esp_mode: str, directory: str, targets: list[str]
+    ) -> None:
+        """make runs tosa_to_lcs.sh once, with the mode as an explicit option.
+
+        With nothing else set it passes nothing else, so every default is the
+        script's own. No LCS_* variable is assigned in front of the command: the
+        script rejects them.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+        )
+
+        makefile = (exp_dir / "Makefile").read_text()
+        target = " ".join(f"$(ODIR)/{directory[len('output/'):]}/{t}" for t in targets)
+        assert f"TARGET={target}\n" in makefile
+
+        command = _lowering_command(_make_dry_run(exp_dir))
+        assert command[1:] == ["output/01_tosa.mlir", directory, "--mode", esp_mode]
+        assert not any("LCS_" in word for word in command)
+
+    @_needs_make
+    def test_a_missing_plugin_is_an_error(self, tmp_path: Path) -> None:
+        """The plugin is a real prerequisite: without it make stops and names it."""
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
+        missing = exp_dir / "nowhere" / "SODAPlugin.so"
+
+        result = subprocess.run(
+            ["make", "-n", f"MLIR_PLUGIN_PATH={missing}"],
+            cwd=exp_dir,
+            capture_output=True,
+            text=True,
+        )
+
+        assert result.returncode != 0
+        assert "SODAPlugin.so" in result.stderr
+
+    @_needs_make
+    @pytest.mark.parametrize(
+        ("esp_mode", "output"),
+        [
+            ("single-kernel", "output/esp/baseline/05_hw_acc.ll"),
+            ("reusable", "output/esp/baseline/reusable/host.ll"),
+        ],
+    )
+    @pytest.mark.parametrize("library", ["SODAPlugin.so", "SODATosaPlugin.so"])
+    def test_a_rebuilt_plugin_makes_the_hardware_stale(
+        self, tmp_path: Path, esp_mode: str, output: str, library: str
+    ) -> None:
+        """Generated hardware older than either plugin library is regenerated.
+
+        The TOSA input and the recorded options are declared old, so only the
+        plugin can make the output stale.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+        )
+        plugin = _stand_in_plugin(exp_dir)
+        fresh, stale = _regenerated_when_newer(
+            exp_dir, output, plugin.parent / library, f"MLIR_PLUGIN_PATH={plugin}"
+        )
+        assert not fresh
+        assert stale
+
+    @_needs_make
+    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
+    @pytest.mark.parametrize("library", ["SODAPlugin.so", "SODATosaPlugin.so"])
+    def test_the_default_plugins_are_prerequisites(
+        self, tmp_path: Path, esp_mode: str, library: str
+    ) -> None:
+        """Without any plugin variable make depends on the plugins it will load.
+
+        The default is build/plugin/lib beside SCRIPTS_DIR, so the test gives make
+        a private copy of scripts/ and re-dates the stand-in libraries there.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+        )
+        scripts = _private_scripts(tmp_path)
+        fresh, stale = _regenerated_when_newer(
+            exp_dir, _LCS_OUTPUT[esp_mode], scripts.parent / "build/plugin/lib" / library,
+            f"SCRIPTS_DIR={scripts}", default_plugin=True,
+        )
+        assert not fresh
+        assert stale
+
+    @_needs_make
+    def test_a_missing_default_plugin_is_an_error(self, tmp_path: Path) -> None:
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
+        scripts = _private_scripts(tmp_path)
+        (scripts.parent / "build/plugin/lib/SODATosaPlugin.so").unlink()
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            _make_dry_run(exp_dir, f"SCRIPTS_DIR={scripts}", default_plugin=True)
+        assert "SODATosaPlugin.so not found" in error.value.stderr
+
+    @_needs_make
+    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
+    @pytest.mark.parametrize("how", ["command line", "environment"])
+    def test_an_overridden_tosa_plugin_is_the_prerequisite(
+        self, tmp_path: Path, esp_mode: str, how: str
+    ) -> None:
+        """SODAP_TOSA_PLUGIN names the library the scripts load, so make depends on that file."""
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+        )
+        other = tmp_path / "elsewhere" / "tosa.so"
+        other.parent.mkdir()
+        other.touch()
+        args = [f"MLIR_PLUGIN_PATH={_stand_in_plugin(exp_dir)}"]
+        env = {}
+        if how == "command line":
+            args.append(f"SODAP_TOSA_PLUGIN={other}")
+        else:
+            env["SODAP_TOSA_PLUGIN"] = str(other)
+        target = exp_dir / _LCS_OUTPUT[esp_mode]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for sibling in _LCS_SIBLINGS:
+            (target.parent / sibling).touch()
+        old = ["-o", "output/01_tosa.mlir", "-o", "output/esp/lcs-options"]
+        now = target.stat().st_mtime
+        os.utime(other, (now - 100, now - 100))
+        fresh = _make_dry_run(exp_dir, *old, _LCS_OUTPUT[esp_mode], *args, env=env)
+        os.utime(other, (now + 100, now + 100))
+        stale = _make_dry_run(exp_dir, *old, _LCS_OUTPUT[esp_mode], *args, env=env)
+        assert "tosa_to_lcs.sh" not in fresh
+        assert "tosa_to_lcs.sh" in stale
+
+    @_needs_make
+    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
+    @pytest.mark.parametrize("selected", ["default", "LCS_TRANSFORM"])
+    def test_the_transform_library_in_use_is_a_prerequisite(
+        self, tmp_path: Path, esp_mode: str, selected: str
+    ) -> None:
+        """An edited transform library regenerates the hardware: the default one, or the one LCS_TRANSFORM names."""
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+        )
+        scripts = _private_scripts(tmp_path)
+        args = [f"SCRIPTS_DIR={scripts}"]
+        library = scripts / "lcs" / "transform.mlir"
+        if selected == "LCS_TRANSFORM":
+            library = tmp_path / "custom-transform.mlir"
+            shutil.copy(scripts / "lcs" / "transform.mlir", library)
+            args.append(f"LCS_TRANSFORM={library}")
+        fresh, stale = _regenerated_when_newer(
+            exp_dir, _LCS_OUTPUT[esp_mode], library, *args, default_plugin=True
+        )
+        assert not fresh
+        assert stale
+        if selected == "LCS_TRANSFORM":
+            # The default library is then not an input: re-dating it changes nothing.
+            os.utime(library, (0, 0))
+            fresh, stale = _regenerated_when_newer(
+                exp_dir, _LCS_OUTPUT[esp_mode], scripts / "lcs" / "transform.mlir", *args,
+                default_plugin=True,
+            )
+            assert not fresh
+            assert not stale
+
+    @_needs_make
+    def test_the_binary_stage_links_on_every_request(self, tmp_path: Path) -> None:
+        """make links again whenever the binary is asked for, so the executable cannot be stale.
+
+        What the link depends on (the configured SoC, its headers and linker script,
+        the toolchain) is outside what make can track, so nothing is tracked. The
+        link script is replaced by a stand-in that behaves as the real one does at
+        its edges: it removes both outputs first, fails for a SoC directory that
+        does not exist, and otherwise writes both, here from a file of the SoC and
+        the device. make is run for real; the kernel object is declared up to date.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="binary")
+        scripts = _private_scripts(tmp_path)
+        log = tmp_path / "links.log"
+        (scripts / "link_esp_app.sh").write_text(
+            "#!/bin/sh\n"
+            'rm -f "$2" "${2%.*}.bin"\n'
+            f'echo "$ESP_ROOT $SODAP_ESP_DEVICE_NAME" >> {log}\n'
+            '[ -f "$ESP_ROOT/esplink.h" ] || { echo "no such SoC" >&2; exit 1; }\n'
+            'for f in "$2" "${2%.*}.bin"; do { cat "$ESP_ROOT/esplink.h"; echo "$SODAP_ESP_DEVICE_NAME"; } > "$f"; done\n'
+        )
+        out = exp_dir / "output/esp/baseline"
+        out.mkdir(parents=True)
+        (out / "06_kernel_riscv.o").touch()
+        elf, raw = out / "07_kernel.riscv", out / "07_kernel.bin"
+        soc = tmp_path / "soc"
+        soc.mkdir()
+        (soc / "esplink.h").write_text("0x80000000\n")
+        clean = {k: v for k, v in os.environ.items()
+                 if not k.startswith(("LCS_", "ESP_", "SODAP_ESP_")) and k not in _PLUGIN_VARIABLES}
+
+        def make(root: Path, device: str) -> int:
+            return subprocess.run(
+                ["make", "-o", "output/esp/baseline/06_kernel_riscv.o", f"SCRIPTS_DIR={scripts}",
+                 f"ESP_ROOT={root}", "SODAP_ESP_DEVICE_ID=0x07a", f"SODAP_ESP_DEVICE_NAME={device}"],
+                cwd=exp_dir, env=clean, capture_output=True, text=True,
+            ).returncode
+
+        def links() -> int:
+            return len(log.read_text().splitlines()) if log.exists() else 0
+
+        assert make(soc, "sld,first") == 0 and links() == 1
+        assert elf.read_text() == raw.read_text() == "0x80000000\nsld,first\n"
+        assert make(soc, "sld,first") == 0 and links() == 2, "an unchanged request links again"
+        # The fourth review's case: the SoC is reconfigured in place, same path, same variables.
+        (soc / "esplink.h").write_text("0x90000000\n")
+        assert make(soc, "sld,first") == 0 and links() == 3
+        assert elf.read_text() == raw.read_text() == "0x90000000\nsld,first\n"
+        raw.unlink()
+        assert make(soc, "sld,first") == 0 and links() == 4 and raw.exists()
+        assert make(soc, "sld,second") == 0 and links() == 5
+        assert elf.read_text() == raw.read_text() == "0x90000000\nsld,second\n"
+        # An invalid SoC must fail and leave no executable from the earlier link.
+        assert make(tmp_path / "no-such-soc", "sld,third") != 0 and links() == 6
+        assert not elf.exists() and not raw.exists()
+        assert make(soc, "sld,third") == 0 and elf.read_text() == "0x90000000\nsld,third\n"
+        assert "link-options" not in (scripts / "mkinc/ll_to_riscv.mk").read_text()
+
+    @_needs_make
+    def test_the_native_host_is_rebuilt_on_every_request(self, tmp_path: Path) -> None:
+        """native.so is compiled again whenever it is asked for, with the runtime as it is then.
+
+        make does not track the runtime and its headers; scripts/lcs/native_host.sh
+        compiles on every request and removes the previous library first. The
+        compiler is a stand-in that fails when a quoted include of its sources is
+        missing and otherwise writes its inputs to its output. make is run for real
+        on a private copy of scripts/ with a private runtime beside it.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm", esp_mode="reusable")
+        scripts = _private_scripts(tmp_path)
+        plugins = scripts.parent / "examples/soda-plugins"
+        source = plugins / "lib/sodap/ExecutionEngine/ReusableOperatorRuntime.cpp"
+        header = plugins / "include/sodap/ExecutionEngine/DmaTransport.h"
+        for file in (source, header):
+            file.parent.mkdir(parents=True)
+        source.write_text('#include "sodap/ExecutionEngine/DmaTransport.h"\nruntime one\n')
+        header.write_text("transport\n")
+        compiler = tmp_path / "compiler.py"
+        compiler.write_text(
+            "#!/usr/bin/env python3\n"
+            "import re, sys\nfrom pathlib import Path\n"
+            "a = sys.argv[1:]; out = a[a.index('-o') + 1]\n"
+            "dirs = [Path(x[2:]) for x in a if x.startswith('-I')]\n"
+            "text = ''\n"
+            "for f in [x for x in a if x.endswith(('.ll', '.cpp'))]:\n"
+            "    t = Path(f).read_text(); text += t\n"
+            "    for inc in re.findall(r'#include \"([^\"]+)\"', t):\n"
+            "        if not any((d / inc).is_file() for d in dirs): sys.exit(f'{inc} not found')\n"
+            "Path(out).write_text(text)\n"
+        )
+        compiler.chmod(0o755)
+        out = exp_dir / "output/esp/baseline/reusable"
+        out.mkdir(parents=True)
+        (out / "host.ll").write_text("host\n")
+        library = out / "native.so"
+        clean = {k: v for k, v in os.environ.items()
+                 if not k.startswith("LCS_") and k not in (*_PLUGIN_VARIABLES, "SODAP_DIR", "CLANG")}
+
+        def make() -> int:
+            return subprocess.run(
+                ["make", "-o", "output/esp/baseline/reusable/host.ll", f"SCRIPTS_DIR={scripts}",
+                 f"CLANG={compiler}", "output/esp/baseline/reusable/native.so"],
+                cwd=exp_dir, env=clean, capture_output=True, text=True,
+            ).returncode
+
+        assert make() == 0 and "runtime one" in library.read_text()
+        source.write_text(source.read_text().replace("runtime one", "runtime two"))
+        os.utime(source, (0, 0))  # not newer than anything: the rebuild does not rely on dates
+        assert make() == 0 and "runtime two" in library.read_text()
+        library.unlink()
+        assert make() == 0 and library.exists()
+        header.unlink()
+        assert make() != 0, "a runtime that no longer compiles is an error"
+        assert not library.exists(), "and leaves no library from the earlier build"
+        fragment = (scripts / "mkinc/ll_to_riscv.mk").read_text()
+        assert "runtime-sources" not in fragment and "$(wildcard $(sort" not in fragment
+
+    @_needs_make
+    @pytest.mark.parametrize(
+        "variable", ["MLIR_PLUGIN_PATH", "SODAP_TOSA_PLUGIN", "LCS_TRANSFORM", "LCS_COMPUTE_LANES"]
+    )
+    def test_a_changed_path_or_value_changes_the_option_stamp(
+        self, tmp_path: Path, variable: str
+    ) -> None:
+        """The stamp the outputs depend on records option values and the paths of the transform and the plugins.
+
+        Two files with equal dates under different paths are different inputs;
+        only the stamp can tell make so.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
+        scripts = _private_scripts(tmp_path)
+        stamp = exp_dir / "output/esp/lcs-options"
+        values = []
+        for name in ("a", "b"):
+            if variable == "LCS_COMPUTE_LANES":
+                values.append({"a": "16", "b": "32"}[name])
+                continue
+            other = tmp_path / name / "file"
+            other.parent.mkdir()
+            other.touch()
+            values.append(str(other))
+
+        def build(value: str) -> tuple[str, int]:
+            clean = {k: v for k, v in os.environ.items()
+                     if not k.startswith("LCS_") and k not in _PLUGIN_VARIABLES}
+            subprocess.run(
+                ["make", "output/esp/lcs-options", f"SCRIPTS_DIR={scripts}", f"{variable}={value}"],
+                cwd=exp_dir, env=clean, check=True, capture_output=True,
+            )
+            return stamp.read_text(), stamp.stat().st_mtime_ns
+
+        first = build(values[0])
+        again = build(values[0])
+        assert again == first, "an unchanged configuration must not touch the stamp"
+        changed = build(values[1])
+        assert changed[0] != first[0]
+        assert values[1] in changed[0]
+
+    @pytest.mark.parametrize(
+        ("esp_mode", "advertised"), [("single-kernel", True), ("reusable", False)]
+    )
+    def test_init_offers_profiling_only_where_it_exists(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], esp_mode: str, advertised: bool
+    ) -> None:
+        """The reusable-mode host has no profiling counters, and the option parser rejects the request."""
+        base = _make_base_dir(tmp_path)
+        _run_scaffold(base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode)
+        assert ("LCS_PROFILE=true" in capsys.readouterr().out) == advertised
+
+    @_needs_make
+    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
+    def test_make_passes_only_the_options_that_are_set(
+        self, tmp_path: Path, esp_mode: str
+    ) -> None:
+        """Each LCS_* Make variable becomes its option, on the command line."""
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base,
+            output_dir="e",
+            backend="esp",
+            stage="llvm",
+            esp_mode=esp_mode,
+            esp_schedule="serial-tasks",
+        )
+
+        command = _lowering_command(
+            _make_dry_run(
+                exp_dir,
+                "LCS_COMPUTE_LANES=32",
+                "LCS_PLM_BYTES=65536",
+                "LCS_PROFILE=true",
+                "LCS_GEMM_LANES=16",
+            )
+        )
+        assert command[3:] == [
+            "--mode",
+            esp_mode,
+            "--schedule",
+            "serial-tasks",
+            "--compute-lanes",
+            "32",
+            "--plm-bytes",
+            "65536",
+            "--profile",
+            "true",
+            "--gemm-lanes",
+            "16",
+        ]
+        assert not any("LCS_" in word for word in command)
+
+    @_needs_make
+    def test_make_takes_the_schedule_from_the_command_line_and_the_environment(
+        self, tmp_path: Path
+    ) -> None:
+        """scripts/run_polybench.sh sets LCS_SCHEDULE in make's environment."""
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
+
+        from_command_line = _make_dry_run(exp_dir, "LCS_SCHEDULE=serial-tasks")
+        from_environment = _make_dry_run(exp_dir, env={"LCS_SCHEDULE": "serial-tasks"})
+
+        for dry_run in (from_command_line, from_environment):
+            assert _lowering_command(dry_run)[5:] == ["--schedule", "serial-tasks"]
+
+    @_needs_make
+    @pytest.mark.parametrize(
+        ("esp_mode", "variable", "option", "sizes"),
+        [
+            ("single-kernel", "LCS_TILE_SIZES", "--tile-sizes", "[[40, 220, 30], [40, 220]]"),
+            ("reusable", "LCS_GEMM_TILE_SIZES", "--gemm-tile-sizes", "[[128, 64, 64]]"),
+            ("reusable", "LCS_CONV_TILE_SIZES", "--conv-tile-sizes", "[[1, 128, 64, 64]]"),
+            ("reusable", "LCS_ADD_TILE_SIZES", "--add-tile-sizes", "[[1, 4096]]"),
+        ],
+    )
+    def test_make_passes_tile_sizes_as_one_argument(
+        self, tmp_path: Path, esp_mode: str, variable: str, option: str, sizes: str
+    ) -> None:
+        """Tile sizes are given as the compiler reports them, spaces and brackets included.
+
+        They must reach the script as one word: unquoted, the shell would split
+        them at the spaces and could expand the brackets as a pattern.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+        )
+
+        command = _lowering_command(_make_dry_run(exp_dir, f"{variable}={sizes}"))
+        assert command[5:] == [option, sizes]
+
+    @_needs_make
+    def test_fragment_does_not_export_its_variables(self, tmp_path: Path) -> None:
+        """An LCS_* variable must not reach the script through the environment.
+
+        Make exports the variables of its command line and of its own
+        environment to every recipe unless told otherwise, and tosa_to_lcs.sh
+        refuses to run with one set.
+        """
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
+        (exp_dir / "probe.mk").write_text(
+            "include Makefile\nprobe:\n\t@env | grep '^LCS_' || true\n"
+        )
+
+        result = subprocess.run(
+            ["make", "-f", "probe.mk", "probe", "LCS_SCHEDULE=serial-tasks"],
+            cwd=exp_dir,
+            env={**os.environ, "LCS_PROFILE": "true"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout == ""
+
+    def test_removed_variables_are_gone(self) -> None:
+        """The fragment names no option the script no longer has."""
+        from benches import REPO_ROOT
+
+        fragment = (REPO_ROOT / "scripts" / "mkinc" / "ll_to_riscv.mk").read_text()
+        for name in (
+            "LCS_OUTSTANDING_LOADS",
+            "LCS_SEQUENTIAL",
+            "LCS_OVERLAP",
+            "LCS_DMA_ABI",
+            "LCS_DMA_WORD_STRIDE",
+            "LCS_REGISTER_BLOCK",
+            "LCS_BANK_LOCAL",
+            "LCS_FP_UNITS",
+            "LCS_REUSABLE_GEMM",
+            "LCS_GEMM_TILE_M",
+            "LCS_GEMM_TILE_N",
+            "LCS_GEMM_TILE_K",
+            "LCS_GEMM_SCHEDULE",
+        ):
+            assert name not in fragment
 
 
 # ---------------------------------------------------------------------------

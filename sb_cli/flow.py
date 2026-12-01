@@ -44,6 +44,16 @@ STAGES: tuple[str, ...] = (
     "gds",
 )
 
+# How the esp backend maps the kernel to hardware. "single-kernel" generates one
+# accelerator for the whole kernel; "reusable" generates one run-time-configurable
+# engine per operator family and a host that invokes them. See docs/ESPFlow.md.
+ESP_MODES: tuple[str, ...] = ("single-kernel", "reusable")
+DEFAULT_ESP_MODE = "single-kernel"
+
+# Tile schedule of the esp backend, in either mode. Not selecting one leaves the
+# choice to scripts/tosa_to_lcs.sh, the one place its default is written.
+ESP_SCHEDULES: tuple[str, ...] = ("overlap", "serial-tasks")
+
 # Build script scaffolded into the experiment. "make" is the generated Makefile
 # that chains the scripts/ wrappers and finishes in OpenROAD-flow-scripts;
 # "siliconcompiler" additionally writes sc_flow.py, which drives the same tools
@@ -88,9 +98,30 @@ _TARGET_TEMPLATES: dict[tuple[str, str], str] = {
     # container can go -- the final link needs an ESP checkout, see ll_to_riscv.sh.
     ("esp", "llvm"): "$(ODIR)/esp/{flow}/05_kernel_riscv.ll $(ODIR)/esp/{flow}/05_hw_acc.ll",
     ("esp", "object"): "$(ODIR)/esp/{flow}/06_kernel_riscv.o $(ODIR)/esp/{flow}/06_verilog.v",
-    ("esp", "binary"): "$(ODIR)/esp/{flow}/07_kernel.riscv",
+    ("esp", "binary"): "$(ODIR)/esp/{flow}/07_kernel.riscv $(ODIR)/esp/{flow}/07_kernel.bin",
     ("esp", "verilog"): "$(ODIR)/esp/{flow}/06_verilog.v",
 }
+
+# TARGET path per stage for the esp backend in reusable mode. The engines of a
+# program are only known once it is lowered, so "llvm" names the host and the
+# plan that lists them, and "verilog" the list of the RTL files Bambu wrote.
+# There is no "object": scripts/ll_to_riscv.sh stages a single-kernel application.
+_ESP_REUSABLE_TARGET_TEMPLATES: dict[str, str] = {
+    # Everything the stage produces for the host is requested, so that a missing file is made again; the
+    # engines are listed in engines.tsv, which the verilog stage reads.
+    "llvm": " ".join(
+        "$(ODIR)/esp/{flow}/reusable/" + name
+        for name in ("host.ll", "graph.json", "parameters.bin", "host-riscv.o", "native.so")
+    ),
+    "verilog": "$(ODIR)/esp/{flow}/reusable/06_verilog.txt",
+}
+
+
+def _target_template(backend: str, stage: str, esp_mode: str) -> str | None:
+    """Return the TARGET template of a (backend, stage) pair, or None if it has none."""
+    if backend == "esp" and esp_mode == "reusable":
+        return _ESP_REUSABLE_TARGET_TEMPLATES.get(stage)
+    return _TARGET_TEMPLATES.get((backend, stage))
 
 
 def gds_platform(device: str) -> str:
@@ -108,9 +139,9 @@ def gds_platform(device: str) -> str:
     return device.split("-")[0]
 
 
-def _supported_stages(backend: str) -> list[str]:
+def _supported_stages(backend: str, esp_mode: str = DEFAULT_ESP_MODE) -> list[str]:
     """Return the stages `backend` has a target template for, in STAGES order."""
-    return [s for s in STAGES if (backend, s) in _TARGET_TEMPLATES]
+    return [s for s in STAGES if _target_template(backend, s, esp_mode) is not None]
 
 
 def resolve_target(
@@ -120,6 +151,7 @@ def resolve_target(
     *,
     device: str,
     top_fname: str = DEFAULT_TOP_FNAME,
+    esp_mode: str = DEFAULT_ESP_MODE,
 ) -> str:
     """Return the Makefile TARGET path for a (flow, backend, stage) triple.
 
@@ -129,6 +161,7 @@ def resolve_target(
         stage: One of STAGES.
         device: Bambu device name, used to derive the gds PDK directory.
         top_fname: Bambu top function name, used in the gds path.
+        esp_mode: One of ESP_MODES. Only the esp backend reads it.
 
     Returns:
         The TARGET path, with `$(ODIR)` left unexpanded.
@@ -143,8 +176,17 @@ def resolve_target(
         raise ValueError(f"Unknown backend: '{backend}'. Choose from {list(BACKENDS)}")
     if stage not in STAGES:
         raise ValueError(f"Unknown stage: '{stage}'. Choose from {list(STAGES)}")
+    if esp_mode not in ESP_MODES:
+        raise ValueError(
+            f"Unknown esp mode: '{esp_mode}'. Choose from {list(ESP_MODES)}"
+        )
 
-    template = _TARGET_TEMPLATES.get((backend, stage))
+    template = _target_template(backend, stage, esp_mode)
+    if template is None and backend == "esp" and esp_mode != DEFAULT_ESP_MODE:
+        raise ValueError(
+            f"Backend 'esp' in {esp_mode} mode does not support stage '{stage}'. "
+            f"Supported stages: {_supported_stages(backend, esp_mode)}"
+        )
     if template is None:
         raise ValueError(
             f"Backend '{backend}' does not support stage '{stage}'. "
@@ -171,6 +213,8 @@ class ExperimentConfig:
     instrumentation: str = NONE_RECIPE  # recipe name; "none" = no instrumentation
     builder: str = "make"  # one of BUILDERS; "make" scaffolds the Makefile only
     default_ts: str = SIMPLE_SCHEDULE
+    esp_mode: str = DEFAULT_ESP_MODE  # one of ESP_MODES; read by the esp backend only
+    esp_schedule: str | None = None  # one of ESP_SCHEDULES; None = the script's default
 
     @property
     def target_name(self) -> str:
@@ -179,7 +223,13 @@ class ExperimentConfig:
 
     def target_path(self) -> str:
         """Return the Makefile TARGET path for this config."""
-        return resolve_target(self.flow, self.backend, self.stage, device=self.device)
+        return resolve_target(
+            self.flow,
+            self.backend,
+            self.stage,
+            device=self.device,
+            esp_mode=self.esp_mode,
+        )
 
 # TODO: adjust to pick a path such as xilinx tools mounted in the container
 def stage_targets_block(
@@ -188,6 +238,7 @@ def stage_targets_block(
     *,
     device: str,
     top_fname: str = DEFAULT_TOP_FNAME,
+    esp_mode: str = DEFAULT_ESP_MODE,
 ) -> str:
     """Render `.PHONY` stage aliases for every stage `backend` can reach.
 
@@ -201,7 +252,7 @@ def stage_targets_block(
     Returns:
         The Makefile fragment, with `$(ODIR)` left unexpanded.
     """
-    stages = _supported_stages(backend)
+    stages = _supported_stages(backend, esp_mode)
     lines = [f".PHONY: all {' '.join(stages)}", ""]
     for stage in stages:
         if stage == "gds" and device not in _OPENROAD_DEVICES:
@@ -214,7 +265,14 @@ def stage_targets_block(
                 f"{', '.join(_OPENROAD_DEVICES)} get OpenROAD scripts.' >&2; exit 1"
             )
             continue
-        path = resolve_target(flow, backend, stage, device=device, top_fname=top_fname)
+        path = resolve_target(
+            flow,
+            backend,
+            stage,
+            device=device,
+            top_fname=top_fname,
+            esp_mode=esp_mode,
+        )
         lines.append(f"{stage}: {path}")
     return "\n".join(lines) + "\n"
 

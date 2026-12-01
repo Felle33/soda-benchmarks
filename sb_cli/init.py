@@ -13,7 +13,12 @@ from datetime import datetime
 from pathlib import Path
 
 from benches import REPO_ROOT, catalog
-from sb_cli.flow import ExperimentConfig, ip_integration_block, stage_targets_block
+from sb_cli.flow import (
+    DEFAULT_ESP_MODE,
+    ExperimentConfig,
+    ip_integration_block,
+    stage_targets_block,
+)
 from sb_cli.recipes import NONE_RECIPE, resolve_recipe
 from sb_cli.registry import Registry
 from sb_cli.schedules import resolve_schedule
@@ -246,10 +251,19 @@ def scaffold(config: ExperimentConfig, output_dir: str | None, base_dir: Path) -
 
     # Resolve the instrumentation recipe (None for the "none" sentinel) before
     # creating files so an unknown recipe fails fast.
+    if config.backend != _ESP_BACKEND and (
+        config.esp_mode != DEFAULT_ESP_MODE or config.esp_schedule is not None
+    ):
+        raise ValueError("--esp_mode and --esp_schedule need --backend esp")
     if config.backend == _ESP_BACKEND and config.instrumentation == NONE_RECIPE:
+        profiling = (
+            " (make LCS_PROFILE=true enables profiling)"
+            if config.esp_mode == DEFAULT_ESP_MODE
+            else ""
+        )
         print(
-            "[sb-cli] Backend 'esp': generated LCS accelerator and matching host "
-            "(make LCS_PROFILE=true enables profiling)"
+            f"[sb-cli] Backend 'esp', {config.esp_mode} mode: generated accelerator "
+            f"and matching host{profiling}"
         )
     recipe = resolve_recipe(config.instrumentation)
 
@@ -295,8 +309,9 @@ def scaffold(config: ExperimentConfig, output_dir: str | None, base_dir: Path) -
         "ip_integration_block": ip_integration_block(recipe),
         "default_ts": config.default_ts,
         "scripts_dir": str(REPO_ROOT / "scripts"),
+        "esp_schedule": config.esp_schedule or "",
         "stage_targets_block": stage_targets_block(
-            config.flow, config.backend, device=config.device
+            config.flow, config.backend, device=config.device, esp_mode=config.esp_mode
         ),
         "created_at": created_at,
     }

@@ -14,7 +14,15 @@ import argparse
 from pathlib import Path
 
 import benches
-from sb_cli.flow import BACKENDS, BUILDERS, FLOWS, STAGES
+from sb_cli.flow import (
+    BACKENDS,
+    BUILDERS,
+    DEFAULT_ESP_MODE,
+    ESP_MODES,
+    ESP_SCHEDULES,
+    FLOWS,
+    STAGES,
+)
 from sb_cli.recipes import NONE_RECIPE, available_recipes
 from sb_cli.schedules import SIMPLE_SCHEDULE, available_schedules
 
@@ -99,6 +107,24 @@ def _add_init_parser(
         default="verilog",
         choices=STAGES,
         help="How far down the compilation path to build",
+    )
+    p.add_argument(
+        "--esp_mode",
+        default=DEFAULT_ESP_MODE,
+        choices=ESP_MODES,
+        help=(
+            "esp backend: one accelerator for the whole kernel, or one "
+            "reusable engine per operator family (default: single-kernel)"
+        ),
+    )
+    p.add_argument(
+        "--esp_schedule",
+        default=None,
+        choices=ESP_SCHEDULES,
+        help=(
+            "esp backend: tile schedule. Not given, scripts/tosa_to_lcs.sh "
+            "uses its default (overlap)"
+        ),
     )
     p.add_argument(
         "--instrumentation",
@@ -230,6 +256,8 @@ def main() -> None:
             instrumentation=args.instrumentation,
             builder=args.builder,
             default_ts=args.default_ts,
+            esp_mode=args.esp_mode,
+            esp_schedule=args.esp_schedule,
         )
         # An unknown recipe or an unavailable schedule is a usage error, so it
         # reaches the user as a message rather than a traceback.

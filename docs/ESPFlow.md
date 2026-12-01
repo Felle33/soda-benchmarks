@@ -11,6 +11,16 @@ There are two modes:
 | Single kernel | `single-kernel` | One accelerator for the complete computation, with tensor shapes fixed at compile time | One launch per run |
 | Reusable | `reusable` | One engine per operator family present (GEMM, 2D convolution, element-wise addition); shapes and addresses are run-time parameters | One launch per operator instance; reshape, transpose, pooling, concatenation and ReLU run on the CPU; any other operation is a compile-time error |
 
+and two entry points, which run the same compiler script (`scripts/tosa_to_lcs.sh`) and give the same output:
+
+- `sb-cli` with `--backend esp`, for the kernels of the benches catalog (`sb-cli list`). It scaffolds an
+  experiment directory with a Makefile. Start here.
+- `scripts/pytorch_to_esp.py`, for a PyTorch model outside the catalog, such as the CNNs. It also writes the
+  input fixtures and the PyTorch reference output.
+
+The defaults of all compiler options are written once, in `scripts/lcs/options.sh`. Both entry points pass on
+only the options they are given.
+
 ## Prerequisites
 
 - LLVM/MLIR 19 with `mlir-opt`, `soda-opt` and torch-mlir. The `agostini01/soda-trixie:v19.03` image provides
@@ -60,6 +70,64 @@ same two paths, depends on those files and on the transform library in use (`LCS
 and records the paths with the option values, so a rebuilt plugin, an edited library or a changed path
 regenerates the hardware. Work in a
 Git clone: the lowering records the commit of the compiler (`git rev-parse HEAD`) and fails in an exported tree.
+
+## Catalog kernels with sb-cli
+
+```bash
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --stage llvm \
+  --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_esp
+make -C benches/experiments/gemm_esp
+```
+
+`sb-cli init` writes `benches/experiments/gemm_esp/` (`--base_dir` selects another place) and `make` builds the
+stage chosen at `init`. Every stage is also a Make target, so `make -C <experiment> verilog` works in an
+experiment scaffolded for `llvm`.
+
+| `sb-cli init` option | Default | Meaning |
+|---|---|---|
+| `--esp_mode` | `single-kernel` | `single-kernel` or `reusable` |
+| `--esp_schedule` | not set (`overlap`) | `overlap` or `serial-tasks`; written to the experiment's Makefile as `LCS_SCHEDULE` |
+| `--stage` | `verilog` | `llvm`: hardware LLVM and host. `verilog`: Bambu RTL. `object`: RTL and the RISC-V object of the host (single-kernel only). `binary`: the bare-metal executable for a configured ESP SoC (single-kernel only; see "The binary stage") |
+
+| Stage | Single-kernel output, in `output/esp/<flow>/` | Reusable output, in `output/esp/<flow>/reusable/` |
+|---|---|---|
+| `llvm` | `05_hw_acc.ll`, `architecture.xml`, `05_kernel_riscv.ll`, `05_cpu_baseline.ll` | `host.ll`, `graph.json`, `parameters.bin`, `host-riscv.o`, `native.so` (the host with the runtime, for native checks; compiled again on every `make`), `engines/<name>/05_hw_acc.ll` and `architecture.xml` |
+| `verilog` | `06_verilog.v` | `06_verilog.txt`, the list of `engines/<name>/bambu_syn/forward_kernel.v` |
+| `object` | `06_kernel_riscv.o`, `06_verilog.v` | not available |
+| `binary` | `07_kernel.riscv`, `07_kernel.bin` | not available |
+
+The compiler options are Make variables, given on the `make` command line or in the environment. A variable that
+is not set is not passed, and the compiler uses its default. The sections below describe each option.
+
+| Make variable | Compiler option | Default |
+|---|---|---|
+| `LCS_SCHEDULE` | `--schedule` | `overlap` |
+| `LCS_COMPUTE_LANES` | `--compute-lanes` | 64 |
+| `LCS_PLM_BYTES` | `--plm-bytes` | 327680 |
+| `LCS_REUSE_BUFFER_BUDGET` | `--reuse-bytes` | 262144 |
+| `LCS_PROFILE` | `--profile` (single-kernel mode; `true` is an error in reusable mode) | `false` |
+| `LCS_DMA_REQUEST_CYCLES`, `LCS_DMA_WORD_CYCLES` | `--request-cycles`, `--word-cycles` | 64, 1 |
+| `LCS_DMA_DATA_WIDTH` | `--dma-width` | 64 |
+| `LCS_CONV_LANES`, `LCS_GEMM_LANES`, `LCS_ADD_LANES` | `--conv-lanes`, `--gemm-lanes`, `--add-lanes` (reusable mode) | 64, automatic, 4 |
+| `LCS_TRANSFORM` | `--transform-file` | `scripts/lcs/transform.mlir` |
+| `LCS_TILE_SIZES` | `--tile-sizes` (single-kernel mode) | the compiler's search |
+| `LCS_GEMM_TILE_SIZES`, `LCS_CONV_TILE_SIZES`, `LCS_ADD_TILE_SIZES` | `--gemm-tile-sizes`, `--conv-tile-sizes`, `--add-tile-sizes` (reusable mode) | the compiler's selection |
+| `LCS_FOLD_CONV_AFFINE` | `--fold-conv-affine` (reusable mode) | `false` |
+
+```bash
+make -C benches/experiments/gemm_esp LCS_SCHEDULE=serial-tasks LCS_PROFILE=true
+make -C benches/experiments/gemm_esp LCS_TILE_SIZES='[[4, 5, 10], [4, 5]]'
+```
+
+`scripts/run_polybench.sh <dataset>` scaffolds and builds the catalog kernels with both schedules. The esp
+backend lowers eleven of the fifteen catalog kernels: atax, doitgen, gemm, gesummv, symm, syr2k, syrk, threemm,
+trmm, twomm and twomm_mm. It does not lower bicg, gemmreuse, gemver and mvt (no tile candidate is accepted, or
+the kernel needs a transpose inside the accelerator); the script skips these four and lists them, and
+`RUN_POLYBENCH_ALL=1` builds them anyway.
+
+The rest of this guide uses `scripts/pytorch_to_esp.py`; its options have the names of the compiler options above.
+(`--mode kernel`, `--mode network`, `--network` and `--network-host-only` are accepted as deprecated spellings.) Without `--mode` it
+uses the reusable mode.
 
 ## Single-kernel mode
 
@@ -296,6 +364,55 @@ writes `result.json` with the status and the cycle count of every invocation. `o
 capture in this format, so it also tests the GEMM engine; the tree has no generator of GEMM captures.
 
 `baremetal_main.c` in the same directory is the entry point of a reusable-mode program on the board.
+
+## The binary stage
+
+`--stage binary` links the host of a single-kernel accelerator, the run-time library and a test driver into a
+bare-metal executable for one configured ESP SoC. The reusable mode has no `binary` stage.
+
+```bash
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --stage binary \
+  --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_binary
+make -C benches/experiments/gemm_binary ESP_ROOT=<esp>/socs/<board> \
+  SODAP_ESP_DEVICE_ID=0x07a SODAP_ESP_DEVICE_NAME=sld,sqr_bambu
+```
+
+- `ESP_ROOT` is the SoC directory of an ESP checkout, `<esp>/socs/<board>`, after the SoC was configured, not the
+  checkout itself. The link reads `socgen/esp/.esp_config` (the processor, which must be Ariane, and the
+  cache-line width) and compiles against the generated headers in `socgen/esp/` (`soc_defs.h`, `soc_locs.h`,
+  `esplink.h`). From the checkout, `<esp>` = `ESP_ROOT/../..`, it uses
+  `soft/common/drivers/baremetal/common_bare.mk`, the `probe`, `utils` and `monitors` driver sources, and
+  `soft/ariane` (start-up code, linker script). Without these the stage stops with an error that names the
+  missing file.
+- `SODAP_ESP_DEVICE_ID` and `SODAP_ESP_DEVICE_NAME` identify the accelerator in that SoC: the ID is in
+  `socketgen/sld_devices.vhd`, the name is the `compatible` string in `socgen/esp/riscv.dts`.
+- The RISC-V GNU toolchain of the ESP checkout must be on `PATH` (`riscv64-unknown-elf-gcc` and `g++`;
+  `CROSS_COMPILE` selects another prefix). The container image does not have it.
+- ESP's own variables are used when given: `DESIGN_PATH` (then `ESP_ROOT` may be the ESP checkout),
+  `BUILD_PATH`, `CPU_ARCH`, `CACHELINE_WIDTH`, `EXTRA_CFLAGS`.
+- The stage is qualified with the GNU linker of ESP's RISC-V toolchain (the staged Makefile removes the ISA
+  attribute section of the Clang-compiled kernel object, which the linker of ESP's GCC 8 rejects). The boot ROM
+  jumps to the DRAM base of the SoC (`DRAM_BASE_ADDR` in `socgen/esp/esplink.h`, 0x80000000), where the flat
+  binary is loaded, so the flat binary must begin with the instructions at `_start`. Every link is checked on
+  the two files it exports: the ELF entry point and `_start` are the boot address; `_start` is loaded at the boot
+  address (its physical address, not only its virtual one) and nothing is loaded below it; and the first bytes of
+  `07_kernel.bin` are the bytes the ELF holds for `_start`. An image that fails is deleted and the stage fails.
+  `ESP_LD=<linker>` selects another linker, but it is accepted only if it gives that image: `ld.lld` 16 with
+  ESP's linker script puts data first and is refused. The check is about where the code is; it does not execute
+  the image.
+
+The outputs are `output/esp/<flow>/07_kernel.riscv` (ELF) and `07_kernel.bin`, copied from where ESP's makefile
+wrote them. The build directory is `output/esp/<flow>/esp-app/build` unless `BUILD_PATH` names another; by
+default nothing is written in the ESP checkout. `make` links again every time the binary is requested (about a
+second for this kernel): the link depends on the configured SoC, its headers and linker script and on the
+toolchain, which `make` cannot track, so nothing is assumed to be up to date. Every link removes the outputs of
+the previous one first and rebuilds all objects; a link that fails leaves no executable. The executable calls the
+kernel on the
+inputs in `testdata.h`, compares the result with the PyTorch result and prints `TEST PASSED` or `TEST FAILED`.
+
+ESP's `probe` driver allocates the DMA buffers from `0xa0100000`. For a full-system RTL simulation with a small
+memory model, add ESP's own override to the `make` command, for 16 MiB:
+`EXTRA_CFLAGS='-DOVERRIDE_DRAM_SIZE=16777216 -DDRAM_BASE=0x80000000'`.
 
 ## Known limitations
 
