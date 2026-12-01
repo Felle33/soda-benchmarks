@@ -45,6 +45,27 @@ struct DataflowToLLVMPipelineOptions
       *this, "include-panda-path", llvm::cl::init(SODAP_BAMBU_INCLUDE),
       llvm::cl::desc("Directory holding ac_channel.h")};
 };
+struct ReusableOperatorBackendOptions
+    : public PassPipelineOptions<ReusableOperatorBackendOptions> {
+  Option<std::string> family{*this,"family",llvm::cl::init("gemm"),llvm::cl::desc("Operator compute family: gemm, conv or add")};
+  Option<unsigned> lanes{*this,"lanes",llvm::cl::init(64),llvm::cl::desc("FP32 core lane budget")};
+  Option<unsigned> dmaWidth{*this,"dma-width",llvm::cl::init(64),llvm::cl::desc("Packed DMA width")};
+  Option<uint64_t> plmBytes{*this,"plm-bytes",llvm::cl::init(327680),llvm::cl::desc("Local array storage budget")};
+  Option<std::string> computeReport{*this,"compute-report",llvm::cl::init("compute_plan.json")};
+  Option<std::string> storageReport{*this,"storage-report",llvm::cl::init("compute_storage.json")};
+};
+struct ReusableOperatorPipelineOptions : public PassPipelineOptions<ReusableOperatorPipelineOptions> {
+  Option<std::string> family{*this,"family",llvm::cl::init("gemm")};
+  Option<unsigned> lanes{*this,"lanes",llvm::cl::init(64)};
+  Option<unsigned> dmaWidth{*this,"dma-width",llvm::cl::init(64)};
+  Option<uint64_t> plmBytes{*this,"plm-bytes",llvm::cl::init(327680)};
+  Option<uint64_t> reuseBytes{*this,"reuse-bytes",llvm::cl::init(262144)};
+  Option<std::string> schedule{*this,"schedule",llvm::cl::init("overlap"),llvm::cl::desc("overlap or serial-tasks")};
+  Option<std::string> transformFile{*this,"transform-file",llvm::cl::init("")};
+  Option<std::string> directory{*this,"directory",llvm::cl::init(".")};
+  Option<std::string> tileSizes{*this,"tile-sizes",llvm::cl::init(""),
+    llvm::cl::desc("GEMM or convolution engine tile instead of the selection")};
+};
 struct KernelHostOptions : public PassPipelineOptions<KernelHostOptions> {
   Option<bool> profile{*this,"profile",llvm::cl::init(false),llvm::cl::desc("Add profiling counters to the host")};
   Option<unsigned> dmaWidth{*this,"dma-width",llvm::cl::init(64)};
@@ -114,6 +135,35 @@ void mlir::sodap::registerDataflowToLLVMPipeline() {
         pm.addPass(createCanonicalizerPass());
         pm.addPass(createCSEPass());
       });
+  PassPipelineRegistration<ReusableOperatorBackendOptions>(
+      "sodap-reusable-operator-backend",
+      "Lower a scheduled model-derived operator tile through guarded/tail DMA, "
+      "shared compute-budget/banking passes and LLVM conversion",
+      [](OpPassManager &pm, const ReusableOperatorBackendOptions &o) {
+        // Keep the registered sequence in the compiler. The shell driver only
+        // passes target budgets and orchestrates frontends/tool invocations.
+        std::string compute;
+        if(o.family=="gemm" || o.family=="conv") compute=
+          kernel::compute(o.lanes,o.plmBytes,o.computeReport,o.storageReport)+
+          ",sodap-register-block-matmul{rows=1 cols=1},canonicalize,cse,";
+        else if(o.family=="add") compute=
+          "sodap-bank-matmul-buffers{pointwise=true rows=1 cols=" + std::to_string(o.lanes) +
+          " plm-bytes=" + std::to_string(o.plmBytes) + " report=" + o.storageReport.getValue() + "},"
+          "sodap-register-block-pointwise{lanes=" + std::to_string(o.lanes) + "},canonicalize,cse,";
+        else llvm::report_fatal_error("unsupported reusable operator compute family");
+        std::string pipeline =
+          // The pointwise backend computes and stores exactly the loaded part of
+          // a tile (each lane is guarded by the run-time extent), so padding a
+          // partial tile with zeros is dead work there; contractions keep it.
+          std::string("func.func(sodap-dataflow-guard-reads,sodap-dataflow-tails") +
+          (o.family=="add" ? "{zero-fill=false}" : "") + "),"
+          "sodap-dataflow-copy-to-dma{dma-word-stride=2 dma-data-width=" + std::to_string(o.dmaWidth) + "},"
+          "func.func(sodap-dataflow-tasks-to-nodes),sodap-dataflow-nodes-to-func,"
+          + compute +
+          "func.func(convert-linalg-to-loops),sodap-legalize-fp-minmax," + kernel::llvmBackend();
+        if (failed(parsePassPipeline(pipeline, pm)))
+          llvm::report_fatal_error("cannot construct reusable operator backend pipeline");
+      });
   PassPipelineRegistration<SingleKernelBackendOptions>(
       "sodap-single-kernel-backend",
       "Select and lower single-kernel tiles with shared compute/storage heuristics",
@@ -150,6 +200,34 @@ void mlir::sodap::registerDataflowToLLVMPipeline() {
           llvm::report_fatal_error("cannot construct single-kernel backend pipeline");
       });
 
+  PassPipelineRegistration<ReusableOperatorPipelineOptions>("sodap-reusable-operator-pipeline",
+      "Model-derived operator frontend, transform scheduling and registered backend",
+      [](OpPassManager &pm,const ReusableOperatorPipelineOptions &o) {
+        std::string dir=o.directory;
+        bool serialTasks = o.schedule == "serial-tasks";
+        if (!serialTasks && o.schedule != "overlap")
+          llvm::report_fatal_error("unknown reusable-operator schedule");
+        std::string select;
+        if(o.family=="gemm" || o.family=="conv")
+          select="sodap-select-reusable-hardware{lanes="+std::to_string(o.lanes)+
+            " plm-bytes="+std::to_string(o.plmBytes)+" report="+dir+"/hardware_selection.json"+
+            (o.tileSizes.empty() ? "" : " tile-sizes="+o.tileSizes.getValue())+"},"
+            "sodap-snapshot-kernel-ir{file="+dir+"/hardware_selected.mlir},"
+            "sodap-snapshot-kernel-ir{file="+dir+"/outlined.mlir},";
+        std::string pipeline=select+"builtin.module("+kernel::frontend(true)+"),"
+          "sodap-apply-lcs-transform{family="+o.family.getValue()+" lanes="+std::to_string(o.lanes)+
+          " transform-file="+o.transformFile.getValue()+" report-dir="+dir+"},"
+          "sodap-snapshot-kernel-ir{file="+dir+"/tasks.mlir},"
+          "builtin.module("+kernel::bufferize()+"),sodap-snapshot-kernel-ir{file="+dir+"/bufferized.mlir},"
+          "builtin.module("+kernel::schedule(o.reuseBytes,serialTasks)+"),sodap-snapshot-kernel-ir{file="+dir+"/dataflow.mlir},"
+          "builtin.module(sodap-dataflow-report-cost{dma-data-width="+std::to_string(o.dmaWidth)+
+          " file=schedule_cost.json request-cycles=64 word-cycles=1 dma-word-stride=2 plm-bytes="+std::to_string(o.plmBytes)+"}),"
+          "builtin.module(sodap-reusable-operator-backend{family="+o.family.getValue()+" lanes="+std::to_string(o.lanes)+
+          " plm-bytes="+std::to_string(o.plmBytes)+" dma-width="+std::to_string(o.dmaWidth)+
+          " compute-report="+dir+"/compute_plan.json storage-report="+dir+"/compute_storage.json}),"
+          "sodap-tiles-to-llvm,sodap-emit-hls-configuration{lanes="+std::to_string(o.lanes)+" directory="+dir+"}";
+        if(failed(parsePassPipeline(pipeline,pm))) llvm::report_fatal_error("cannot construct operator pipeline");
+      });
   PassPipelineRegistration<>("sodap-kernel-cpu-frontend","Single-kernel CPU reference frontend",
       [](OpPassManager &pm) {
         if(failed(parsePassPipeline(kernel::frontend()+","+kernel::bufferize(),pm)))

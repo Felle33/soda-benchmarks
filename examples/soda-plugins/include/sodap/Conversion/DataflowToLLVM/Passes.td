@@ -107,6 +107,17 @@ def SnapshotKernelIR : Pass<"sodap-snapshot-kernel-ir", "::mlir::ModuleOp"> {
   let options = [Option<"file", "file", "std::string", "\"\"", "Output filename">];
 }
 
+def SelectReusableHardware : Pass<"sodap-select-reusable-hardware", "::mlir::ModuleOp"> {
+  let summary = "Select shape-independent GEMM tiles from compute and storage budgets";
+  let options = [
+    Option<"lanes", "lanes", "unsigned", "64", "FP32 contraction lane budget">,
+    Option<"plmBytes", "plm-bytes", "uint64_t", "327680", "Total local storage budget">,
+    Option<"report", "report", "std::string", "\"\"", "Optional hardware selection JSON">,
+    Option<"tileSizes", "tile-sizes", "std::string", "\"\"",
+           "Engine tile to use instead of the selection: [[M,N,K]] for GEMM, [[1,M,N,K]] for convolution">
+  ];
+}
+
 def PrepareComputeBudget : Pass<"sodap-prepare-compute-budget", "::mlir::ModuleOp"> {
   let summary = "Normalize FP32 contractions and allocate one shared compute budget";
   let options = [

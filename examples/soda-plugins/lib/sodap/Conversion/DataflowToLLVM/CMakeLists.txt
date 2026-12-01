@@ -2,6 +2,7 @@ add_mlir_dialect_library(MLIRSODAPDataflowToLLVM
         ConvertDataflowToLLVM.cpp
         BankedMemrefs.cpp
         ComputeBudget.cpp
+        SelectReusableHardware.cpp
         SelectKernelTiles.cpp
         EmitBambuArchitecture.cpp
         Pipelines.cpp

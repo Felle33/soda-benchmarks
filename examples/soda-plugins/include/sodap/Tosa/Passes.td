@@ -126,17 +126,33 @@ def TosaOutlineKernel : Pass<"sodap-tosa-outline-kernel", "::mlir::ModuleOp"> {
 }
 
 def TosaOutlineOperators : Pass<"sodap-tosa-outline-operators", "::mlir::ModuleOp"> {
-  let summary = "Move each operator into a tile module of its own";
+  let summary = "Move each GEMM into a tile module of its own";
+  let options = [Option<"sourceSemantics", "source-semantics", "bool", "false",
+      "Distinguish absent C from explicit beta*C, preserving NaN behavior (descriptor v3)">];
   let description = [{
     The per-operator alternative to `sodap-tosa-outline-kernel`. Each
-    `tosa.matmul`, in program order, becomes the only op of
-    `module @matmul_<i> attributes {sodap.tile = i, sodap.tile_dir =
-    "tiles/matmul_<i>"}` holding `@matmul_<i>`, and is replaced by a
-    `dataflow.launch` of it. Everything else (reshapes, transposes,
-    elementwise ops) stays in its function, the host, run by the CPU.
+    `tosa.matmul`, in program order, with the ops around it that make a GEMM,
+    `D = alpha * A.B + beta * C`, as torch-mlir writes it:
+
+    - the matmul's reshape to a matrix (its batch of 1 dropped);
+    - a `tosa.mul` of that by a tensor of one f32 (alpha), optional;
+    - a `tosa.add` of that and C, optional, where C may be a `tosa.mul` by a
+      tensor of one f32 (beta) with no other use;
+
+    becomes the only computation of `module @gemm_<i> attributes {sodap.tile
+    = i, sodap.tile_dir = "tiles/gemm_<i>", sodap.operator = "gemm"}` holding
+    `@gemm_<i>(A, B, C, alpha, beta) -> D`, and is replaced by a
+    `dataflow.launch` of it. A missing alpha is 1; a missing beta is 1 with C,
+    0 without, and then C is a `tensor.empty`. The GEMM grows only through
+    values with one use: an intermediate another op reads is the GEMM's
+    result. GEMMs with the same types launch the same tile. Everything else
+    (transposes, other elementwise ops) stays in its function, the host, run
+    by the CPU.
   }];
   let dependentDialects = [
+    "::mlir::arith::ArithDialect",
     "::mlir::sodap::dataflow::DataflowDialect",
+    "::mlir::tensor::TensorDialect",
     "::mlir::tosa::TosaDialect"
   ];
 }
@@ -155,7 +171,10 @@ def JoinMultipleTiles : Pass<"sodap-join-multiple-tiles", "::mlir::ModuleOp"> {
     (`ReusableGemmABI.h`), and the module `sodap.invocations`, the dimensions
     of every launch, for the tile sizes' cost model.
 
-    Only `matmul` today: `(A: MxK, B: KxN, M, K, N) -> C: MxN`.
+    Only `gemm` today: `(A: MxK, B: KxN, C: MxN, M, K, N, alpha, beta) -> D:
+    MxN`, `D = alpha * A.B + beta * C`. C and D share the descriptor's C: the
+    accelerator writes D over C. C has `sodap.read_unless_zero` = beta's
+    argument (`sodap-dataflow-guard-reads`).
   }];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
@@ -163,6 +182,47 @@ def JoinMultipleTiles : Pass<"sodap-join-multiple-tiles", "::mlir::ModuleOp"> {
     "::mlir::tensor::TensorDialect",
     "::mlir::tosa::TosaDialect"
   ];
+}
+
+def TosaFoldConvAffine : Pass<"sodap-tosa-fold-conv-affine", "::mlir::func::FuncOp"> {
+  let summary = "Evaluate constant inference parameters; optionally fold channelwise affine operations into convolutions";
+  let description = [{
+    Always evaluates operations whose operands are all constants (reshape,
+    rsqrt, mul, sub, add) with ordinary FP32 rounding. That is exact: the
+    program computes the same values.
+
+    With `reassociate=true` it also folds a constant per-channel multiply,
+    subtract or add that follows a convolution into the convolution's weights
+    and bias, which is how batch normalization disappears from an inference
+    graph. This reassociates FP32 arithmetic: `conv(x, w, b) + c` becomes
+    `conv(x, w, b + c)`, and the two can differ by more than a rounding error
+    when the bias and the convolution sum cancel. It is therefore off by
+    default; a program that needs it must ask for it and validate with its
+    inference tolerances. Only finite constant parameters, single-consumer
+    convolutions and NHWC channel broadcasts qualify. Residual consumers
+    prevent folding.
+  }];
+  let options = [Option<"reassociate", "reassociate", "bool", "false",
+      "Fold constant per-channel affine operations into convolution weights and bias (changes FP32 rounding)">];
+  let dependentDialects = ["::mlir::tosa::TosaDialect"];
+}
+
+def TosaOutlineAdditions : Pass<"sodap-tosa-outline-additions", "::mlir::ModuleOp"> {
+  let summary = "Generalize source additions to a descriptor-backed pointwise tile";
+  let options = [Option<"lanes", "lanes", "unsigned", "4", "Pointwise compute budget">,
+    Option<"plmBytes", "plm-bytes", "uint64_t", "327680", "Total local storage budget">,
+    Option<"tileSizes", "tile-sizes", "std::string", "\"\"",
+           "Engine tile to use instead of the selection: [[1,C]], one row of C elements">];
+  let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::tensor::TensorDialect",
+    "::mlir::func::FuncDialect", "::mlir::tosa::TosaDialect"];
+}
+
+def TosaOutlineConvolutions : Pass<"sodap-tosa-outline-convolutions", "::mlir::ModuleOp"> {
+  let summary = "Represent direct convolution as a structured contraction over a DMA window view";
+  let options = [Option<"lanes", "lanes", "unsigned", "64", "Convolution MAC budget">,
+    Option<"plmBytes", "plm-bytes", "uint64_t", "327680", "Total local storage budget">];
+  let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::tensor::TensorDialect",
+    "::mlir::func::FuncDialect", "::mlir::linalg::LinalgDialect"];
 }
 
 #endif // SODAP_TOSA_PASSES
