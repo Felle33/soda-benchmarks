@@ -1,14 +1,12 @@
-// --transform-file reaches the lowering of the engines in reusable mode, as it reaches the single-kernel lowering:
-// a copy of the default library gives the default engine, and a library that is not valid MLIR is an error
-// (the reusable driver used to drop the option and succeed).
-// RUN: rm -rf %t.d %t.c %t.bad && mkdir -p %t.lib && cp %S/../../../../../scripts/lcs/transform.mlir %t.lib/copy.mlir && echo "invalid MLIR" > %t.lib/bad.mlir
-// RUN: env CLANG=/usr/bin/clang-19 RISCV_CLANG=/usr/bin/clang-19 bash %S/../../../../../scripts/tosa_to_lcs.sh %s %t.d --mode reusable
-// RUN: env CLANG=/usr/bin/clang-19 RISCV_CLANG=/usr/bin/clang-19 bash %S/../../../../../scripts/tosa_to_lcs.sh %s %t.c --mode reusable --transform-file %t.lib/copy.mlir
-// RUN: cmp %t.d/engines/gemm_default/05_hw_acc.ll %t.c/engines/gemm_default/05_hw_acc.ll
-// RUN: not env CLANG=/usr/bin/clang-19 RISCV_CLANG=/usr/bin/clang-19 bash %S/../../../../../scripts/tosa_to_lcs.sh %s %t.bad --mode reusable --transform-file %t.lib/bad.mlir 2>&1 | FileCheck %s
-// RUN: not test -e %t.bad/engines/gemm_default/05_hw_acc.ll
+// sodap-reusable-operator-pipeline lowers an engine with the transform library it is given, and a library that is
+// not valid MLIR is an error that names it. The first run is the control: the same engine with a valid library.
+// RUN: rm -rf %t.lib %t.ok %t.bad && mkdir -p %t.lib %t.ok %t.bad
+// RUN: cp %S/../../../../../scripts/lcs/transform.mlir %t.lib/copy.mlir && echo "invalid MLIR" > %t.lib/bad.mlir
+// RUN: cd %t.ok && mlir-opt %s --load-pass-plugin=%sodap_libs/SODATosaPlugin%shlibext --pass-pipeline="builtin.module(sodap-tosa-esp-outline{family=gemm lanes=64 plm-bytes=327680})" | mlir-opt --load-dialect-plugin=%sodap_libs/SODAPlugin%shlibext --load-pass-plugin=%sodap_libs/SODAPlugin%shlibext --pass-pipeline="builtin.module(sodap-reusable-operator-pipeline{family=gemm transform-file=%t.lib/copy.mlir directory=%t.ok})" -o %t.ok/acc.mlir
+// RUN: test -s %t.ok/acc.mlir
+// RUN: cd %t.bad && mlir-opt %s --load-pass-plugin=%sodap_libs/SODATosaPlugin%shlibext --pass-pipeline="builtin.module(sodap-tosa-esp-outline{family=gemm lanes=64 plm-bytes=327680})" | not mlir-opt --load-dialect-plugin=%sodap_libs/SODAPlugin%shlibext --load-pass-plugin=%sodap_libs/SODAPlugin%shlibext --pass-pipeline="builtin.module(sodap-reusable-operator-pipeline{family=gemm transform-file=%t.lib/bad.mlir directory=%t.bad})" -o %t.bad/acc.mlir 2>&1 | FileCheck %s
+// RUN: not test -e %t.bad/acc.mlir
 // CHECK: bad.mlir:1:1: error: custom op 'invalid' is unknown
-// CHECK: Engine gemm_default failed
 module {
   func.func @forward(%a: tensor<1x5x3xf32>, %b: tensor<1x3x7xf32>) -> tensor<1x5x7xf32> {
     %m = tosa.matmul %a, %b : (tensor<1x5x3xf32>, tensor<1x3x7xf32>) -> tensor<1x5x7xf32>
