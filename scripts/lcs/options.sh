@@ -5,8 +5,6 @@ mode=single-kernel
 schedule=overlap
 family=
 lanes=64
-lanes_given=false
-gemm_lanes_given=false
 plm_bytes=327680
 reuse_bytes=262144
 dma_width=64
@@ -36,10 +34,10 @@ while (($#)); do
   [[ $# -ge 2 ]] || { echo "Missing option value: $1" >&2; exit 1; }
   case "$1" in
     --mode) mode=$2 ;; --schedule) schedule=$2 ;; --hardware-family) family=$2 ;;
-    --compute-lanes) lanes=$2; lanes_given=true ;; --plm-bytes) plm_bytes=$2 ;; --reuse-bytes) reuse_bytes=$2 ;;
+    --compute-lanes) lanes=$2 ;; --plm-bytes) plm_bytes=$2 ;; --reuse-bytes) reuse_bytes=$2 ;;
     --dma-width) dma_width=$2 ;; --request-cycles) request_cycles=$2 ;; --word-cycles) word_cycles=$2 ;;
     --profile) profile=$2 ;; --transform-file) transform_file=$2 ;;
-    --conv-lanes) conv_lanes=$2 ;; --gemm-lanes) gemm_lanes=$2; gemm_lanes_given=true ;; --add-lanes) add_lanes=$2 ;;
+    --conv-lanes) conv_lanes=$2 ;; --gemm-lanes) gemm_lanes=$2 ;; --add-lanes) add_lanes=$2 ;;
     --tile-sizes) tile_sizes=${2//[[:space:]]/} ;; --gemm-tile-sizes) gemm_tile_sizes=${2//[[:space:]]/} ;;
     --conv-tile-sizes) conv_tile_sizes=${2//[[:space:]]/} ;; --add-tile-sizes) add_tile_sizes=${2//[[:space:]]/} ;;
     --fold-conv-affine) fold_conv_affine=$2 ;;
@@ -61,29 +59,5 @@ done
 for value in "$tile_sizes" "$gemm_tile_sizes" "$conv_tile_sizes" "$add_tile_sizes"; do
   [[ -z $value || $value =~ ^\[(\[[0-9]+(,[0-9]+)*\],?)+\]$ ]] || { echo "Tile sizes must be a list of lists of integers, such as [[40, 220, 30], [40, 220]]; got $value" >&2; exit 1; }
 done
-# In reusable mode --compute-lanes names the GEMM engine's units, as --gemm-lanes does. This is the one place
-# where the two spellings meet: make, the driver and a direct call all reach it. With a hardware family the
-# script generates one engine and --compute-lanes is that engine's.
-if [[ $mode == reusable && -z $family ]]; then
-  if [[ $lanes_given == true && $gemm_lanes_given == true ]]; then
-    echo 'Give --gemm-lanes or --compute-lanes in reusable mode, not both' >&2; exit 1
-  fi
-  [[ $lanes_given == true ]] && gemm_lanes=$lanes
-fi
-# Profiling counters exist in the single-kernel host and its CPU baseline only. Every entry point reaches this
-# check, so make LCS_PROFILE=true in a reusable experiment fails like the driver's --profile does.
-if [[ $mode == reusable && $profile == true ]]; then
-  echo '--profile is only valid in --mode single-kernel: the reusable-mode host has no profiling counters' >&2; exit 1
-fi
-if [[ $mode == single-kernel && $gemm_lanes_given == true ]]; then
-  echo '--gemm-lanes is only valid in reusable mode; use --compute-lanes' >&2; exit 1
-fi
-if [[ $mode == single-kernel && -n $gemm_tile_sizes$conv_tile_sizes$add_tile_sizes ]]; then
-  echo 'Per-engine tile sizes are only valid in reusable mode; use --tile-sizes' >&2; exit 1
-fi
-if [[ $mode == single-kernel && $fold_conv_affine == true ]]; then
-  echo '--fold-conv-affine is only valid in reusable mode' >&2; exit 1
-fi
-if [[ $mode == reusable && -z $family && -n $tile_sizes ]]; then
-  echo 'Reusable mode takes tile sizes per engine: --gemm-tile-sizes, --conv-tile-sizes, --add-tile-sizes' >&2; exit 1
-fi
+# Which option belongs to which mode is checked once, by sb-cli init (sb_cli/flow.py, check_esp_options): this
+# parser forwards what it is given and checks only the values it branches on.

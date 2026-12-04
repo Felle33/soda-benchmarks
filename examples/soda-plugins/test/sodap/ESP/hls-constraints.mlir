@@ -65,4 +65,10 @@
 // CRLF: contains a blank, a carriage return or another non-printing character
 // RUN: echo "-C=a=1 --device=other" > %t.dir/blank/bambu_fp_constraints.txt
 // RUN: not env BAMBU_BIN=%S/Inputs/fake_bambu.sh bash %S/../../../../../scripts/ll_to_verilog_esp_version.sh %t.dir/blank/05_hw_acc.ll forward_kernel 2>&1 | FileCheck %s --check-prefix=CRLF
+// The device and the clock period are options of the script; its environment does not set them.
+// RUN: mkdir -p %t.dir/options && cp %t.dir/unbudgeted/05_hw_acc.ll %t.dir/unbudgeted/architecture.xml %t.dir/unbudgeted/bambu_fp_constraints.txt %t.dir/options/
+// RUN: env BAMBU_BIN=%S/Inputs/fake_bambu.sh BAMBU_DEVICE=ignored BAMBU_CLOCK_PERIOD=3 bash %S/../../../../../scripts/ll_to_verilog_esp_version.sh %t.dir/options/05_hw_acc.ll forward_kernel --device xc7vx485t-2ffg1761 --clock-period 20
+// RUN: FileCheck %s --check-prefix=OPTIONS --input-file %t.dir/options/bambu_syn/command.txt
+// OPTIONS: --clock-period=20 {{.*}}--device=xc7vx485t-2ffg1761
+// OPTIONS-NOT: ignored
 module {}

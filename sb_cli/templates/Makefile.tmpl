@@ -43,9 +43,7 @@ BAMBU_CLOCK_PERIOD?=$clock_period
 # experiments dropped into the same ESP checkout stay distinguishable.
 ESP_APP_NAME?=$experiment_name
 ESP_FLOW?=$flow
-# Options of scripts/tosa_to_lcs.sh for the esp backend, see scripts/mkinc/ll_to_riscv.mk.
-# Empty leaves the script's default. `make LCS_SCHEDULE=serial-tasks` overrides it.
-LCS_SCHEDULE?=$esp_schedule
+$esp_options_block
 
 # Instrumentation IP integration (empty unless an --instrumentation recipe was selected)
 $ip_integration_block

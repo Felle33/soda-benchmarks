@@ -17,8 +17,9 @@ import benches
 from sb_cli.flow import (
     BACKENDS,
     BUILDERS,
-    DEFAULT_ESP_MODE,
+    ESP_FLAGS,
     ESP_MODES,
+    ESP_OPTIONS,
     ESP_SCHEDULES,
     FLOWS,
     STAGES,
@@ -108,24 +109,40 @@ def _add_init_parser(
         choices=STAGES,
         help="How far down the compilation path to build",
     )
-    p.add_argument(
+    esp = p.add_argument_group(
+        "esp backend, both modes",
+        "Written into the experiment's Makefile; another value is another experiment.",
+    )
+    esp.add_argument(
         "--esp_mode",
-        default=DEFAULT_ESP_MODE,
+        default=None,
         choices=ESP_MODES,
         help=(
-            "esp backend: one accelerator for the whole kernel, or one "
-            "reusable engine per operator family (default: single-kernel)"
+            "required with --backend esp: one accelerator for the whole kernel, "
+            "or one reusable engine per operator family"
         ),
     )
-    p.add_argument(
+    esp.add_argument(
         "--esp_schedule",
         default=None,
         choices=ESP_SCHEDULES,
-        help=(
-            "esp backend: tile schedule. Not given, scripts/tosa_to_lcs.sh "
-            "uses its default (overlap)"
-        ),
+        help="tile schedule (default overlap)",
     )
+    esp.add_argument(
+        "--esp_transform_file",
+        default=None,
+        help="transform library grouping operations into tasks (default scripts/lcs/transform.mlir)",
+    )
+    groups = {
+        None: esp,
+        "single-kernel": p.add_argument_group("esp backend, --esp_mode single-kernel"),
+        "reusable": p.add_argument_group("esp backend, --esp_mode reusable"),
+    }
+    for name, _, mode, help_text in ESP_OPTIONS:
+        kind = str if name.endswith("tile_sizes") else int
+        groups[mode].add_argument(f"--{name}", default=None, type=kind, help=help_text)
+    for name, _, mode, help_text in ESP_FLAGS:
+        groups[mode].add_argument(f"--{name}", action="store_true", help=help_text)
     p.add_argument(
         "--instrumentation",
         default=NONE_RECIPE,
@@ -258,6 +275,12 @@ def main() -> None:
             default_ts=args.default_ts,
             esp_mode=args.esp_mode,
             esp_schedule=args.esp_schedule,
+            esp_options={
+                name: getattr(args, name)
+                for name, *_ in (*ESP_OPTIONS, *ESP_FLAGS)
+                if getattr(args, name) not in (None, False)
+            },
+            esp_transform_file=args.esp_transform_file,
         )
         # An unknown recipe or an unavailable schedule is a usage error, so it
         # reaches the user as a message rather than a traceback.

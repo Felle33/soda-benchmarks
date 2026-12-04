@@ -11,15 +11,14 @@ There are two modes:
 | Single kernel | `single-kernel` | One accelerator for the complete computation, with tensor shapes fixed at compile time | One launch per run |
 | Reusable | `reusable` | One engine per operator family present (GEMM, 2D convolution, element-wise addition); shapes and addresses are run-time parameters | One launch per operator instance; reshape, transpose, pooling, concatenation and ReLU run on the CPU; any other operation is a compile-time error |
 
-and two entry points, which run the same compiler script (`scripts/tosa_to_lcs.sh`) and give the same output:
+`sb-cli` with `--backend esp` is the one entry point. `sb-cli init` scaffolds an experiment directory with a
+Makefile, and `make` runs the compiler script (`scripts/tosa_to_lcs.sh`), Bambu and the RISC-V build. The models
+are the kernels of the benches catalog (`sb-cli list`): the PolyBench kernels and the CNNs of `benches/cnn`.
 
-- `sb-cli` with `--backend esp`, for the kernels of the benches catalog (`sb-cli list`). It scaffolds an
-  experiment directory with a Makefile. Start here.
-- `scripts/pytorch_to_esp.py`, for a PyTorch model outside the catalog, such as the CNNs. It also writes the
-  input fixtures and the PyTorch reference output.
-
-The defaults of all compiler options are written once, in `scripts/lcs/options.sh`. Both entry points pass on
-only the options they are given.
+The mode and every compiler option are arguments of `sb-cli init`. They are written into the experiment's
+Makefile and fixed there: neither the environment nor the `make` command line changes them, and another value is
+another experiment. The defaults of the compiler options are those of `scripts/lcs/options.sh`; `sb-cli` passes
+on only the options it is given.
 
 ## Prerequisites
 
@@ -66,27 +65,26 @@ python3 -c 'from lit.main import main; main()' -sv build/plugin/test
 
 The drivers load two plugin libraries: `MLIR_PLUGIN_PATH` (default `build/plugin/lib/SODAPlugin.so`) and
 `SODAP_TOSA_PLUGIN` (default `SODATosaPlugin.so` beside the first). In an sb-cli experiment `make` resolves the
-same two paths, depends on those files and on the transform library in use (`LCS_TRANSFORM`, or the default),
-and records the paths with the option values, so a rebuilt plugin, an edited library or a changed path
-regenerates the hardware. Work in a
-Git clone: the lowering records the commit of the compiler (`git rev-parse HEAD`) and fails in an exported tree.
+same two paths and depends on those files and on the transform library, so a rebuilt plugin or an edited library
+regenerates the hardware. Work in a Git clone: the lowering records the commit of the compiler
+(`git rev-parse HEAD`) and fails in an exported tree.
 
-## Catalog kernels with sb-cli
+## Experiments with sb-cli
 
 ```bash
-sb-cli init --benchmark_name gemm --dataset MINI --backend esp --stage llvm \
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --esp_mode single-kernel --stage llvm \
   --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_esp
 make -C benches/experiments/gemm_esp
 ```
 
 `sb-cli init` writes `benches/experiments/gemm_esp/` (`--base_dir` selects another place) and `make` builds the
 stage chosen at `init`. Every stage is also a Make target, so `make -C <experiment> verilog` works in an
-experiment scaffolded for `llvm`.
+experiment scaffolded for `llvm`. `--device` and `--clock_period` are Bambu's device and clock period (ns).
 
 | `sb-cli init` option | Default | Meaning |
 |---|---|---|
-| `--esp_mode` | `single-kernel` | `single-kernel` or `reusable` |
-| `--esp_schedule` | not set (`overlap`) | `overlap` or `serial-tasks`; written to the experiment's Makefile as `LCS_SCHEDULE` |
+| `--esp_mode` | required | `single-kernel` or `reusable` |
+| `--esp_schedule` | `overlap` | `overlap` or `serial-tasks` |
 | `--stage` | `verilog` | `llvm`: hardware LLVM and host. `verilog`: Bambu RTL. `object`: RTL and the RISC-V object of the host (single-kernel only). `binary`: the bare-metal executable for a configured ESP SoC (single-kernel only; see "The binary stage") |
 
 | Stage | Single-kernel output, in `output/esp/<flow>/` | Reusable output, in `output/esp/<flow>/reusable/` |
@@ -96,75 +94,89 @@ experiment scaffolded for `llvm`.
 | `object` | `06_kernel_riscv.o`, `06_verilog.v` | not available |
 | `binary` | `07_kernel.riscv`, `07_kernel.bin` | not available |
 
-The compiler options are Make variables, given on the `make` command line or in the environment. A variable that
-is not set is not passed, and the compiler uses its default. The sections below describe each option.
+The compiler options are options of `sb-cli init`, grouped by mode in `sb-cli init --help`. An option of the
+other mode is an error of `sb-cli init`, which then creates nothing. A value is written into the Makefile as it
+is given:
 
-| Make variable | Compiler option | Default |
-|---|---|---|
-| `LCS_SCHEDULE` | `--schedule` | `overlap` |
-| `LCS_COMPUTE_LANES` | `--compute-lanes` | 64 |
-| `LCS_PLM_BYTES` | `--plm-bytes` | 327680 |
-| `LCS_REUSE_BUFFER_BUDGET` | `--reuse-bytes` | 262144 |
-| `LCS_PROFILE` | `--profile` (single-kernel mode; `true` is an error in reusable mode) | `false` |
-| `LCS_DMA_REQUEST_CYCLES`, `LCS_DMA_WORD_CYCLES` | `--request-cycles`, `--word-cycles` | 64, 1 |
-| `LCS_DMA_DATA_WIDTH` | `--dma-width` | 64 |
-| `LCS_CONV_LANES`, `LCS_GEMM_LANES`, `LCS_ADD_LANES` | `--conv-lanes`, `--gemm-lanes`, `--add-lanes` (reusable mode) | 64, automatic, 4 |
-| `LCS_TRANSFORM` | `--transform-file` | `scripts/lcs/transform.mlir` |
-| `LCS_TILE_SIZES` | `--tile-sizes` (single-kernel mode) | the compiler's search |
-| `LCS_GEMM_TILE_SIZES`, `LCS_CONV_TILE_SIZES`, `LCS_ADD_TILE_SIZES` | `--gemm-tile-sizes`, `--conv-tile-sizes`, `--add-tile-sizes` (reusable mode) | the compiler's selection |
-| `LCS_FOLD_CONV_AFFINE` | `--fold-conv-affine` (reusable mode) | `false` |
-
-```bash
-make -C benches/experiments/gemm_esp LCS_SCHEDULE=serial-tasks LCS_PROFILE=true
-make -C benches/experiments/gemm_esp LCS_TILE_SIZES='[[4, 5, 10], [4, 5]]'
+```make
+override ESP_LOWERING_OPTIONS := --mode single-kernel --schedule serial-tasks --tile-sizes '[[4, 5, 10], [4, 5]]'
+override ESP_TRANSFORM_FILE := $(SCRIPTS_DIR)/lcs/transform.mlir
+override ESP_HLS_OPTIONS := --device xc7vx485t-2ffg1761 --clock-period 20.0
 ```
 
-`scripts/run_polybench.sh <dataset>` scaffolds and builds the catalog kernels with both schedules. The esp
-backend lowers eleven of the fifteen catalog kernels: atax, doitgen, gemm, gesummv, symm, syr2k, syrk, threemm,
-trmm, twomm and twomm_mm. It does not lower bicg, gemmreuse, gemver and mvt (no tile candidate is accepted, or
-the kernel needs a transpose inside the accelerator); the script skips these four and lists them, and
-`RUN_POLYBENCH_ALL=1` builds them anyway.
+| `sb-cli init` option | Compiler option | Mode | Default |
+|---|---|---|---|
+| `--esp_schedule` | `--schedule` | both | `overlap` |
+| `--esp_plm_bytes` | `--plm-bytes` | both | 327680 |
+| `--esp_reuse_bytes` | `--reuse-bytes` | both | 262144 |
+| `--esp_transform_file` | `--transform-file` | both | `scripts/lcs/transform.mlir` |
+| `--esp_compute_lanes` | `--compute-lanes` | single-kernel | 64 |
+| `--esp_tile_sizes` | `--tile-sizes` | single-kernel | the compiler's search |
+| `--esp_profile` | `--profile true` | single-kernel | off |
+| `--esp_dma_request_cycles`, `--esp_dma_word_cycles` | `--request-cycles`, `--word-cycles` | single-kernel | 64, 1 |
+| `--esp_gemm_lanes`, `--esp_conv_lanes`, `--esp_add_lanes` | `--gemm-lanes`, `--conv-lanes`, `--add-lanes` | reusable | automatic, 64, 4 |
+| `--esp_gemm_tile_sizes`, `--esp_conv_tile_sizes`, `--esp_add_tile_sizes` | `--gemm-tile-sizes`, `--conv-tile-sizes`, `--add-tile-sizes` | reusable | the compiler's selection |
+| `--esp_fold_conv_affine` | `--fold-conv-affine true` | reusable | off |
 
-The rest of this guide uses `scripts/pytorch_to_esp.py`; its options have the names of the compiler options above.
-(`--mode kernel`, `--mode network`, `--network` and `--network-host-only` are accepted as deprecated spellings.) Without `--mode` it
-uses the reusable mode.
+```bash
+sb-cli init --benchmark_name gemm --backend esp --esp_mode single-kernel --esp_schedule serial-tasks \
+  --esp_profile --stage llvm --output_dir gemm_serial
+sb-cli init --benchmark_name gemm --backend esp --esp_mode single-kernel \
+  --esp_tile_sizes '[[4, 5, 10], [4, 5]]' --stage llvm --output_dir gemm_tiles
+```
+
+`scripts/run_polybench.sh <dataset>` scaffolds and builds the PolyBench kernels in single-kernel mode, one
+experiment per schedule (`<kernel>-<dataset>-esp-<stage>-<schedule>`). The esp backend lowers ten of the
+thirteen PolyBench kernels: atax, doitgen, gemm, gesummv, symm, syr2k, syrk, threemm, trmm and twomm. It does not
+lower bicg, gemver and mvt (no tile candidate is accepted, or the kernel needs a transpose inside the accelerator);
+the script skips these three and lists them.
+
+`benches/operator_reuse` holds two kernels where one operator's result feeds the next: `twomm_mm` (`(A @ B) @ C`)
+and `gemmreuse` (`H = A @ B; Y = H @ W`, both returned). The single-kernel mode does not lower `gemmreuse`.
+
+### Models
+
+A model is a catalog kernel: a directory `benches/<suite>/.../<kernel>/` holding `<kernel>.py`, with an
+`nn.Module` whose constructor takes the dataset dimensions and an `init_array(**dims, dtype)` that returns the
+inputs, and a `utils.py` of the suite with `generate_mlir`, `get_dataset_dimensions` and `resolve_dtype`. Inputs
+are contiguous FP32 tensors and the model returns one FP32 tensor. `--dataset` selects the dimensions.
+
+`benches/cnn` holds `resnet18`, `resnet34` and `squeezenet1_1` (torchvision, seeded random weights; `--dataset`
+TEST, MINI, SMALL, MEDIUM and LARGE are 32, 64, 112, 160 and 224 pixel images) and `residual`, a small network with
+two convolutions, a shortcut, pooling and a classifier (TEST and MINI 5x7, SMALL 16x16). The generated
+`torchscript.py` of an experiment writes the TOSA input of the flow, and on request the test data of the binary
+stage (`--emit-testdata`) and the inputs, the PyTorch result and `fixture.json` of the RTL test
+(`--emit-fixture <directory>`).
 
 ## Single-kernel mode
 
 ```bash
-python3 scripts/pytorch_to_esp.py \
-  examples/esp-validation/reusable-gemm/operators/polybench_models.py \
-  --model-options '{"kernel":"gemm","dataset":"MINI"}' \
-  --mode single-kernel --schedule overlap --output <new directory>
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --esp_mode single-kernel \
+  --esp_schedule overlap --stage llvm --output_dir gemm_single
+make -C benches/experiments/gemm_single
 ```
-
-The model file exports `create_model(**options) -> (torch.nn.Module, inputs)`. Inputs are contiguous FP32
-tensors and the model returns one FP32 tensor. The output directory must not exist.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--schedule` | `overlap` | `overlap`: double-buffered tiles, transfers overlap computation. `serial-tasks`: one tile slot, load, compute and store take turns |
-| `--compute-lanes` | 64 | FP32 multiply-add units, divided among the kernel's contractions |
-| `--profile` | off | Add profiling counters: `esp_prof_begin`/`esp_prof_end` calls around the phases of the host and around the kernel of the CPU baseline. The hardware LLVM and `architecture.xml` are the same with and without it. Single-kernel mode only |
-| `--plm-bytes` | 327680 | Budget for local tile memory |
-| `--reuse-bytes` | 262144 | Budget for buffers that keep an intermediate result across tiles |
-| `--dma-request-cycles`, `--dma-word-cycles` | 64, 1 | Cost model of one DMA request and one word, used only to rank tiles |
-| `--dma-width` | 64 | DMA data width in bits |
+| `--esp_schedule` | `overlap` | `overlap`: double-buffered tiles, transfers overlap computation. `serial-tasks`: one tile slot, load, compute and store take turns |
+| `--esp_compute_lanes` | 64 | FP32 multiply-add units, divided among the kernel's contractions |
+| `--esp_profile` | off | Add profiling counters: `esp_prof_begin`/`esp_prof_end` calls around the phases of the host and around the kernel of the CPU baseline. The hardware LLVM and `architecture.xml` are the same with and without it |
+| `--esp_plm_bytes` | 327680 | Budget for local tile memory |
+| `--esp_reuse_bytes` | 262144 | Budget for buffers that keep an intermediate result across tiles |
+| `--esp_dma_request_cycles`, `--esp_dma_word_cycles` | 64, 1 | Cost model of one DMA request and one word, used only to rank tiles |
 
 Tile selection: the compiler evaluates a small set of candidate tile sizes that divide the tensor dimensions
 and fit the budgets, and takes the one with the lowest estimated DMA cycles, then the fewest compute iterations,
-then the least storage. `generated/tile_search.json` lists every candidate.
-`generated/tile_sizes.txt` holds the selection: one list per tiled operation, one size per loop, 0 for a loop
-that is not tiled.
+then the least storage. `tile_search.json` in the output directory lists every candidate.
+`tile_sizes.txt` holds the selection: one list per tiled operation, one size per loop, 0 for a loop that is not
+tiled.
 
-`--tile-sizes` gives the tile sizes instead, in that same notation, so a reported selection can be passed back
+`--esp_tile_sizes` gives the tile sizes instead, in that same notation, so a reported selection can be passed back
 as it is. The search is then not run. Giving the sizes the search selects reproduces its output byte for byte.
 
 ```bash
-python3 scripts/pytorch_to_esp.py \
-  examples/esp-validation/reusable-gemm/operators/polybench_models.py \
-  --model-options '{"kernel":"gemm","dataset":"MINI"}' \
-  --mode single-kernel --tile-sizes '[[4, 5, 10], [4, 5]]' --output <new directory>
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --esp_mode single-kernel \
+  --esp_tile_sizes '[[4, 5, 10], [4, 5]]' --stage llvm --output_dir gemm_4x5
 ```
 
 GEMM MINI computes a 20x25 result from a 20x30 and a 30x25 matrix. The first list tiles the product (rows,
@@ -179,26 +191,23 @@ they fail; it does not fall back to the search:
 - the number of lists and the number of sizes in each must match the kernel's tiled operations and their loops;
 - every size must divide its loop range (single-kernel mode has no partial tiles);
 - tiles that meet in a buffer between two tasks must agree;
-- the scheduled local storage must fit `--plm-bytes`.
+- the scheduled local storage must fit `--esp_plm_bytes`.
 
-Buffers that keep an intermediate result across tiles (`--reuse-bytes`) are decided after tiling, for the given
-tiles. The transform file (`--transform-file` of `scripts/tosa_to_lcs.sh`) defines how operations are grouped
-into tasks; sizes written in it are replaced by the selection or by `--tile-sizes`.
+Buffers that keep an intermediate result across tiles (`--esp_reuse_bytes`) are decided after tiling, for the
+given tiles. The transform file (`--esp_transform_file`) defines how operations are grouped into tasks; sizes
+written in it are replaced by the selection or by `--esp_tile_sizes`.
 
-Output, under `<directory>/generated/`: `05_hw_acc.ll` and `architecture.xml` (the input to Bambu),
+Output, in `output/esp/<flow>/`: `05_hw_acc.ll` and `architecture.xml` (the input to Bambu),
 `05_kernel_riscv.ll` (host), `05_cpu_baseline.ll` (the same program for the CPU, without tasks or tiling),
-`compute_plan.json`, `compute_storage.json`, `tile_sizes.txt` and the intermediate MLIR. The parent directory
-holds the input fixtures (`arg*.bin`), the PyTorch reference output (`reference.bin`) and `fixture.json`.
+`compute_plan.json`, `compute_storage.json`, `tile_sizes.txt` and the intermediate MLIR.
 
 ## Reusable mode
 
 ```bash
-python3 scripts/pytorch_to_esp.py \
-  examples/esp-validation/reusable-gemm/operators/polybench_models.py \
-  --model-options '{"kernel":"twomm","dataset":"MINI"}' --output <new directory>
-
-python3 scripts/pytorch_to_esp.py examples/esp-validation/networks/smoke.py \
-  --model-options '{"case":"residual"}' --output <new directory>
+sb-cli init --benchmark_name twomm --dataset MINI --backend esp --esp_mode reusable --stage llvm --output_dir twomm_reusable
+sb-cli init --benchmark_name residual --dataset MINI --backend esp --esp_mode reusable --stage llvm --output_dir residual
+sb-cli init --benchmark_name resnet18 --dataset LARGE --backend esp --esp_mode reusable --esp_fold_conv_affine \
+  --stage llvm --output_dir resnet18
 ```
 
 What a reusable-mode program may contain:
@@ -222,7 +231,7 @@ A constant combined with a tensor is the usual case that needs attention, becaus
   `error: addition offload requires equal shapes; normalize broadcasting first`. A constant with the full shape of
   `y` is an ordinary addition and works.
 - `conv(x) * k`, `conv(x) - k` and `conv(x) + k`, with `k` a scalar or one value per channel, are folded into the
-  weights and bias of the convolution with `--fold-conv-affine` (below), and only then. The constant must be
+  weights and bias of the convolution with `--esp_fold_conv_affine` (below), and only then. The constant must be
   applied directly to the convolution result, which has no other use: after a ReLU, or on a tensor that is not a
   convolution result, nothing is folded and the errors above remain.
 - The fold works on the exported TOSA graph. torch-mlir turns the layout conversion around a convolution with a
@@ -231,18 +240,16 @@ A constant combined with a tensor is the usual case that needs attention, becaus
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--schedule` | `overlap` | As in single-kernel mode: `overlap` uses two slots per tile buffer, `serial-tasks` one, with about half the local memory |
-| `--gemm-lanes` | automatic: 16 when the program has a convolution, otherwise 64 | Multiply-add units of the GEMM engine (`--compute-lanes` is accepted as a synonym) |
-| `--conv-lanes` | 64 | Multiply-add units of the convolution engine |
-| `--add-lanes` | 4 | Adders of the addition engine |
-| `--plm-bytes` | 327680 | Local memory budget of each engine |
-| `--conv-instance`, `--gemm-instance`, `--add-instance` | 0 | Device index of each engine on the SoC |
-| `--graph-host-only` | off | Generate only the host of the program, no engines |
-| `--fold-conv-affine` | off | Fold a constant per-channel multiply, subtract or add that follows a convolution into its weights and bias. This is what removes batch normalization from an inference graph. It reassociates FP32 arithmetic, see below |
+| `--esp_schedule` | `overlap` | As in single-kernel mode: `overlap` uses two slots per tile buffer, `serial-tasks` one, with about half the local memory |
+| `--esp_gemm_lanes` | automatic: 16 when the program has a convolution, otherwise 64 | Multiply-add units of the GEMM engine |
+| `--esp_conv_lanes` | 64 | Multiply-add units of the convolution engine |
+| `--esp_add_lanes` | 4 | Adders of the addition engine |
+| `--esp_plm_bytes` | 327680 | Local memory budget of each engine |
+| `--esp_fold_conv_affine` | off | Fold a constant per-channel multiply, subtract or add that follows a convolution into its weights and bias. This is what removes batch normalization from an inference graph. It reassociates FP32 arithmetic, see below |
 
 FP32 semantics: by default the compiled program performs the operations of the PyTorch program in the same
 order: nothing is folded, and a constant applied to a convolution result is one of the cases above. With
-`--fold-conv-affine` the compiler rewrites `conv(x, w, b) * s + c` into `conv(x, w*s, b*s + c)`. The two round
+`--esp_fold_conv_affine` the compiler rewrites `conv(x, w, b) * s + c` into `conv(x, w*s, b*s + c)`. The two round
 differently, and when the bias and the convolution sum cancel the results can differ by more than the usual
 tolerance, so the option is a choice of the user and its results must be validated with the tolerances of the
 model. A network with batch normalization, such as the ResNets, needs it: without the option the compiler stops
@@ -253,27 +260,26 @@ and convolution the lanes form a near-square register block, and among power-of-
 fit the memory budget the compiler takes the one with the most multiply-adds per loaded value (ties: longer
 reduction, then less storage). 64 lanes and 327680 bytes give a 128x64x64 tile. Addition uses one row of up to
 4096 elements. Partial tiles at the edges of a tensor are handled at run time. Each engine reports its tile in
-`generated/engines/<name>/tile_sizes.txt`: `[[128, 64, 64]]` (M, N, K) for GEMM, `[[1, 128, 64, 64]]` for
-convolution, `[[1, 4096]]` for addition.
+`engines/<name>/tile_sizes.txt`: `[[128, 64, 64]]` (M, N, K) for GEMM, `[[1, 128, 64, 64]]` for convolution,
+`[[1, 4096]]` for addition.
 
-`--gemm-tile-sizes`, `--conv-tile-sizes` and `--add-tile-sizes` give an engine's tile instead, in that
+`--esp_gemm_tile_sizes`, `--esp_conv_tile_sizes` and `--esp_add_tile_sizes` give an engine's tile instead, in that
 notation. Giving the selected tile reproduces the engine byte for byte. The host does not depend on the tiles.
 
 ```bash
-python3 scripts/pytorch_to_esp.py \
-  examples/esp-validation/reusable-gemm/operators/polybench_models.py \
-  --model-options '{"kernel":"gemm","dataset":"MINI"}' \
-  --gemm-tile-sizes '[[64, 64, 64]]' --output <new directory>
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --esp_mode reusable \
+  --esp_gemm_tile_sizes '[[64, 64, 64]]' --stage llvm --output_dir gemm_64
 ```
 
 A given tile passes the same admission as the compiler's selection, so the tile an engine reports is always
 accepted and reproduces it. A tile is rejected, with the reason, if it has the wrong form for its family, if M or
-N is not a multiple of the register block of the lanes (8x8 for 64 lanes), if its storage exceeds `--plm-bytes`,
-if a size exceeds 2^20, if an addition row exceeds 4096 elements, or if the program has no engine of that
-family. An addition row need not be a multiple of the lanes. A given tile can be smaller than every tile the
-selection considers: 8x8x1 fits a budget of 6000 bytes, under which the selection itself finds nothing.
+N is not a multiple of the register block of the lanes (8x8 for 64 lanes), if its storage exceeds
+`--esp_plm_bytes`, if a size exceeds 2^20, if an addition row exceeds 4096 elements, or if the program has no
+engine of that family. An addition row need not be a multiple of the lanes. A given tile can be smaller than
+every tile the selection considers: 8x8x1 fits a budget of 6000 bytes, under which the selection itself finds
+nothing.
 
-Output, under `<directory>/generated/`: `engines/<name>/05_hw_acc.ll` and `architecture.xml` for each engine,
+Output, in `output/esp/<flow>/reusable/`: `engines/<name>/05_hw_acc.ll` and `architecture.xml` for each engine,
 `host.ll` and `host-riscv.o`, `graph.json` (the ordered launches and buffers) and `parameters.bin`.
 
 ## Host side and the layout contract
@@ -291,13 +297,16 @@ The run-time library is in `examples/soda-plugins/lib/sodap/ExecutionEngine`.
 
 ## HLS
 
+`make verilog` runs Bambu with the device and clock period given to `sb-cli init`. By hand:
+
 ```bash
-BAMBU_DEVICE=xc7vx485t-2ffg1761 BAMBU_CLOCK_PERIOD=20 \
-  bash scripts/ll_to_verilog_esp_version.sh <directory>/generated/05_hw_acc.ll forward_kernel
+bash scripts/ll_to_verilog_esp_version.sh <output>/05_hw_acc.ll forward_kernel \
+  --device xc7vx485t-2ffg1761 --clock-period 20
 ```
 
 This runs Bambu on the hardware LLVM and its `architecture.xml` and writes `bambu_syn/` next to them. For a
-reusable engine pass `generated/engines/<name>/05_hw_acc.ll`. `BAMBU_BIN` selects the Bambu binary.
+reusable engine pass `engines/<name>/05_hw_acc.ll`. Without `--clock-period` the script uses Bambu's default of
+10 ns; without `--device`, Bambu's default device. `BAMBU_BIN` selects the Bambu binary.
 The arithmetic budget reaches Bambu from `bambu_fp_constraints.txt`, which the compiler writes beside the
 hardware LLVM (one `-C=` argument per line). The script refuses a design whose file is missing or empty; the
 earlier generators in `scripts/reusable_nn`, which have no budget, write the single line `# unbudgeted`.
@@ -313,20 +322,18 @@ RTL behind the DMA adapter on that memory image, without stalls and with the DMA
 compares every output word.
 
 ```bash
-root=/tmp/gemm-rtl
-python3 scripts/pytorch_to_esp.py \
-  examples/esp-validation/reusable-gemm/operators/polybench_models.py \
-  --model-options '{"kernel":"gemm","dataset":"MINI"}' \
-  --mode single-kernel --schedule overlap --output $root/src
-ln -s src/generated $root/overlap
-BAMBU_DEVICE=xc7vx485t-2ffg1761 BAMBU_CLOCK_PERIOD=20 \
-  bash scripts/ll_to_verilog_esp_version.sh $root/overlap/05_hw_acc.ll forward_kernel
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --esp_mode single-kernel --esp_schedule overlap \
+  --stage verilog --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_rtl
+exp=benches/experiments/gemm_rtl root=/tmp/gemm-rtl
+make -C $exp
+mkdir -p $root && ln -s $(realpath $exp/output/esp/baseline) $root/overlap
+(cd $exp && python torchscript.py --emit-fixture $root/src)
 python3 examples/esp-validation/native-dma/capture.py $root $root/src
 python3 examples/esp-validation/native-dma/run-component.py $root --variant overlap --wrapper thin
 ```
 
 The harness looks for the design in `$root/overlap` whatever its schedule: for the serial schedule change only
-`--schedule serial-tasks`. The results are `$root/capture/result.json` and
+`--esp_schedule serial-tasks`. The results are `$root/capture/result.json` and
 `$root/components/overlap/thin/result.json`, with the cycle counts. `run-component.py` uses Icarus Verilog
 (`iverilog`, `vvp`), which the container image does not have; run that last command where it is installed.
 The other commands need the container.
@@ -339,23 +346,18 @@ different shapes on the same RTL. Each test runs twice: without stalls, and with
 cycles before each invocation (`--stalls` changes this).
 
 ```bash
-out=/tmp/residual
-python3 scripts/pytorch_to_esp.py examples/esp-validation/networks/smoke.py \
-  --model-options '{"case":"residual"}' --output $out
-for engine in add conv; do
-  BAMBU_DEVICE=xc7vx485t-2ffg1761 BAMBU_CLOCK_PERIOD=20 \
-    bash scripts/ll_to_verilog_esp_version.sh $out/generated/engines/${engine}_default/05_hw_acc.ll forward_kernel
-done
+sb-cli init --benchmark_name residual --dataset MINI --backend esp --esp_mode reusable --stage verilog \
+  --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir residual_rtl
+make -C benches/experiments/residual_rtl
+engines=benches/experiments/residual_rtl/output/esp/baseline/reusable/engines out=/tmp/residual
 
 # Addition: four invocations (odd rows, a tile boundary, ReLU, IEEE special values)
 python3 examples/esp-validation/networks/add_capture.py $out/add-capture
-python3 examples/esp-validation/networks/operator_rtl.py \
-  $out/generated/engines/add_default $out/add-capture $out/add-rtl
+python3 examples/esp-validation/networks/operator_rtl.py $engines/add_default $out/add-capture $out/add-rtl
 
 # Convolution: nine invocations (kernel, stride, padding, channels and activation change)
 python3 examples/esp-validation/networks/conv_capture.py $out/conv-capture
-python3 examples/esp-validation/networks/conv_rtl.py \
-  $out/generated/engines/conv_default $out/conv-capture $out/conv-rtl
+python3 examples/esp-validation/networks/conv_rtl.py $engines/conv_default $out/conv-capture $out/conv-rtl
 ```
 
 The capture scripts write the DMA memory image before each invocation, the expected image and a mask of the
@@ -371,7 +373,7 @@ capture in this format, so it also tests the GEMM engine; the tree has no genera
 bare-metal executable for one configured ESP SoC. The reusable mode has no `binary` stage.
 
 ```bash
-sb-cli init --benchmark_name gemm --dataset MINI --backend esp --stage binary \
+sb-cli init --benchmark_name gemm --dataset MINI --backend esp --esp_mode single-kernel --stage binary \
   --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_binary
 make -C benches/experiments/gemm_binary ESP_ROOT=<esp>/socs/<board> \
   SODAP_ESP_DEVICE_ID=0x07a SODAP_ESP_DEVICE_NAME=sld,sqr_bambu
@@ -423,7 +425,7 @@ memory model, add ESP's own override to the `make` command, for 16 MiB:
 - Single-kernel mode has no partial tiles: tile sizes must divide the tensor dimensions.
 - The addition engine's tile is one row of at most 4096 elements.
 - Only the 64-bit DMA width is qualified on FPGA.
-- Four catalog kernels are not lowered by the esp backend: bicg, gemmreuse, gemver, mvt.
+- Four catalog kernels are not lowered in single-kernel mode: bicg, gemmreuse, gemver, mvt.
 - The `binary` stage exists for the single-kernel mode only and needs a configured ESP SoC and its RISC-V
   toolchain. The tests run the link wrapper with stand-in tools; a real link needs ESP.
 - Reusable mode has no general CPU fallback and no broadcast addition; see the table in "Reusable mode".

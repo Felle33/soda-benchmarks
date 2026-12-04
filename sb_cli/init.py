@@ -14,8 +14,9 @@ from pathlib import Path
 
 from benches import REPO_ROOT, catalog
 from sb_cli.flow import (
-    DEFAULT_ESP_MODE,
     ExperimentConfig,
+    check_esp_options,
+    esp_options_block,
     ip_integration_block,
     stage_targets_block,
 )
@@ -251,19 +252,17 @@ def scaffold(config: ExperimentConfig, output_dir: str | None, base_dir: Path) -
 
     # Resolve the instrumentation recipe (None for the "none" sentinel) before
     # creating files so an unknown recipe fails fast.
-    if config.backend != _ESP_BACKEND and (
-        config.esp_mode != DEFAULT_ESP_MODE or config.esp_schedule is not None
-    ):
-        raise ValueError("--esp_mode and --esp_schedule need --backend esp")
+    check_esp_options(config)
+    transform_file = None
+    if config.esp_transform_file is not None:
+        path = Path(config.esp_transform_file).expanduser().resolve()
+        if not path.is_file():
+            raise ValueError(f"--esp_transform_file: {path} does not exist")
+        transform_file = str(path)
     if config.backend == _ESP_BACKEND and config.instrumentation == NONE_RECIPE:
-        profiling = (
-            " (make LCS_PROFILE=true enables profiling)"
-            if config.esp_mode == DEFAULT_ESP_MODE
-            else ""
-        )
         print(
             f"[sb-cli] Backend 'esp', {config.esp_mode} mode: generated accelerator "
-            f"and matching host{profiling}"
+            "and matching host"
         )
     recipe = resolve_recipe(config.instrumentation)
 
@@ -309,7 +308,7 @@ def scaffold(config: ExperimentConfig, output_dir: str | None, base_dir: Path) -
         "ip_integration_block": ip_integration_block(recipe),
         "default_ts": config.default_ts,
         "scripts_dir": str(REPO_ROOT / "scripts"),
-        "esp_schedule": config.esp_schedule or "",
+        "esp_options_block": esp_options_block(config, transform_file=transform_file),
         "stage_targets_block": stage_targets_block(
             config.flow, config.backend, device=config.device, esp_mode=config.esp_mode
         ),

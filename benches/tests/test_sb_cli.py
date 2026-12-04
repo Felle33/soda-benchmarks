@@ -39,10 +39,17 @@ def _run_scaffold(
     instrumentation: str = "none",
     builder: str = "make",
     default_ts: str = "simple",
-    esp_mode: str = "single-kernel",
+    esp_mode: str | None = None,
     esp_schedule: str | None = None,
+    esp_options: dict[str, object] | None = None,
+    esp_transform_file: str | None = None,
 ) -> Path:
-    """Run scaffold() with given args and return the experiment dir."""
+    """Run scaffold() with given args and return the experiment dir.
+
+    The esp backend requires a mode; it defaults to single-kernel here.
+    """
+    if backend == "esp" and esp_mode is None:
+        esp_mode = "single-kernel"
     from sb_cli.flow import ExperimentConfig
     from sb_cli.init import scaffold
 
@@ -61,6 +68,8 @@ def _run_scaffold(
         default_ts=default_ts,
         esp_mode=esp_mode,
         esp_schedule=esp_schedule,
+        esp_options=esp_options or {},
+        esp_transform_file=esp_transform_file,
     )
     return scaffold(config, output_dir, tmp_path)
 
@@ -105,14 +114,14 @@ def _regenerated_when_newer(exp_dir: Path, output: str, dependency: Path, *args:
                             default_plugin: bool = False) -> tuple[bool, bool]:
     """Whether make would rerun the lowering with `dependency` older, then newer, than the outputs.
 
-    The outputs are created empty; the TOSA input and the recorded options are
-    declared old (-o), so only the dependency can make the outputs stale.
+    The outputs are created empty; the TOSA input is declared old (-o), so only
+    the dependency can make the outputs stale.
     """
     target = exp_dir / output
     target.parent.mkdir(parents=True, exist_ok=True)
     for sibling in _LCS_SIBLINGS:
         (target.parent / sibling).touch()
-    old = ["-o", "output/01_tosa.mlir", "-o", "output/esp/lcs-options"]
+    old = ["-o", "output/01_tosa.mlir"]
     now = target.stat().st_mtime
     os.utime(dependency, (now - 100, now - 100))
     fresh = _make_dry_run(exp_dir, *old, output, *args, default_plugin=default_plugin)
@@ -274,10 +283,18 @@ class TestResolveTarget:
         """
         from sb_cli.flow import _supported_stages, resolve_target
 
+        mode = "single-kernel" if backend == "esp" else None
         with pytest.raises(ValueError, match=f"does not support stage '{stage}'"):
-            resolve_target("baseline", backend, stage, device="nangate45")
+            resolve_target("baseline", backend, stage, device="nangate45", esp_mode=mode)
 
-        assert stage not in _supported_stages(backend)
+        assert stage not in _supported_stages(backend, mode)
+
+    def test_esp_needs_a_mode(self) -> None:
+        """The esp backend has no default mode."""
+        from sb_cli.flow import resolve_target
+
+        with pytest.raises(ValueError, match="needs --esp_mode"):
+            resolve_target("baseline", "esp", "llvm", device="nangate45")
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +322,8 @@ class TestCpuAndEspBackends:
         """Each cpu/esp target resolves to the path its mkinc rule builds."""
         from sb_cli.flow import resolve_target
 
-        got = resolve_target(flow, backend, stage, device="nangate45")
+        mode = "single-kernel" if backend == "esp" else None
+        got = resolve_target(flow, backend, stage, device="nangate45", esp_mode=mode)
         assert got == expected.format(flow=flow)
 
     def test_esp_backend_selects_generated_lcs(self, tmp_path: Path) -> None:
@@ -476,20 +494,63 @@ class TestEspModes:
 
         assert not list((base / "experiments").iterdir())
 
-    def test_makefile_carries_the_schedule(self, tmp_path: Path) -> None:
-        """--esp_schedule lands in LCS_SCHEDULE; without it the variable is empty."""
+    def test_esp_backend_requires_a_mode(self, tmp_path: Path) -> None:
+        """--backend esp without --esp_mode is a usage error, and creates nothing."""
+        from sb_cli.flow import ExperimentConfig
+        from sb_cli.init import scaffold
+
+        base = _make_base_dir(tmp_path)
+        config = ExperimentConfig(
+            benchmark_name=None, dataset="MINI", dtype="float32", device="nangate45",
+            clock_period=5.0, memory_policy="", flow="baseline", backend="esp", stage="llvm",
+        )
+        with pytest.raises(ValueError, match="needs --esp_mode"):
+            scaffold(config, "e", base)
+        assert not list((base / "experiments").iterdir())
+
+    @pytest.mark.parametrize(
+        ("esp_mode", "option"),
+        [
+            ("reusable", "esp_profile"),
+            ("reusable", "esp_tile_sizes"),
+            ("reusable", "esp_compute_lanes"),
+            ("single-kernel", "esp_gemm_lanes"),
+            ("single-kernel", "esp_gemm_tile_sizes"),
+            ("single-kernel", "esp_fold_conv_affine"),
+        ],
+    )
+    def test_an_option_of_the_other_mode_is_rejected(
+        self, tmp_path: Path, esp_mode: str, option: str
+    ) -> None:
+        """sb-cli is the one place that checks which option belongs to which mode."""
+        base = _make_base_dir(tmp_path)
+        with pytest.raises(ValueError, match=f"--{option} is a .* option; this experiment is {esp_mode}"):
+            _run_scaffold(
+                base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode,
+                esp_options={option: True},
+            )
+        assert not list((base / "experiments").iterdir())
+
+    def test_makefile_fixes_the_options(self, tmp_path: Path) -> None:
+        """The options given to init are written into the Makefile, behind `override`."""
         base = _make_base_dir(tmp_path)
         default = _run_scaffold(base, output_dir="d", backend="esp", stage="llvm")
         serial = _run_scaffold(
-            base,
-            output_dir="s",
-            backend="esp",
-            stage="llvm",
-            esp_schedule="serial-tasks",
+            base, output_dir="s", backend="esp", stage="llvm", esp_schedule="serial-tasks",
+            device="xc7vx485t-2ffg1761", clock_period=20.0,
         )
 
-        assert "LCS_SCHEDULE?=\n" in (default / "Makefile").read_text()
-        assert "LCS_SCHEDULE?=serial-tasks\n" in (serial / "Makefile").read_text()
+        default_mk = (default / "Makefile").read_text()
+        assert "override ESP_LOWERING_OPTIONS := --mode single-kernel\n" in default_mk
+        assert "override ESP_TRANSFORM_FILE := $(SCRIPTS_DIR)/lcs/transform.mlir\n" in default_mk
+        serial_mk = (serial / "Makefile").read_text()
+        assert "override ESP_LOWERING_OPTIONS := --mode single-kernel --schedule serial-tasks\n" in serial_mk
+        assert "override ESP_HLS_OPTIONS := --device xc7vx485t-2ffg1761 --clock-period 20.0\n" in serial_mk
+
+    def test_other_backends_carry_no_esp_options(self, tmp_path: Path) -> None:
+        base = _make_base_dir(tmp_path)
+        exp_dir = _run_scaffold(base, output_dir="b", backend="bambu")
+        assert "ESP_LOWERING_OPTIONS" not in (exp_dir / "Makefile").read_text()
 
     @_needs_make
     @pytest.mark.parametrize(
@@ -506,12 +567,13 @@ class TestEspModes:
     def test_make_passes_the_mode_as_an_option(
         self, tmp_path: Path, esp_mode: str, directory: str, targets: list[str]
     ) -> None:
-        """make runs tosa_to_lcs.sh once, with the mode as an explicit option.
+        """make runs tosa_to_lcs.sh once, with the mode and the transform library as explicit options.
 
-        With nothing else set it passes nothing else, so every default is the
-        script's own. No LCS_* variable is assigned in front of the command: the
-        script rejects them.
+        With nothing else given to init it passes nothing else, so every other
+        default is the script's own.
         """
+        from benches import REPO_ROOT
+
         base = _make_base_dir(tmp_path)
         exp_dir = _run_scaffold(
             base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
@@ -522,8 +584,10 @@ class TestEspModes:
         assert f"TARGET={target}\n" in makefile
 
         command = _lowering_command(_make_dry_run(exp_dir))
-        assert command[1:] == ["output/01_tosa.mlir", directory, "--mode", esp_mode]
-        assert not any("LCS_" in word for word in command)
+        assert command[1:] == [
+            "output/01_tosa.mlir", directory, "--mode", esp_mode,
+            "--transform-file", str(REPO_ROOT / "scripts/lcs/transform.mlir"),
+        ]
 
     @_needs_make
     def test_a_missing_plugin_is_an_error(self, tmp_path: Path) -> None:
@@ -627,7 +691,7 @@ class TestEspModes:
         target.parent.mkdir(parents=True, exist_ok=True)
         for sibling in _LCS_SIBLINGS:
             (target.parent / sibling).touch()
-        old = ["-o", "output/01_tosa.mlir", "-o", "output/esp/lcs-options"]
+        old = ["-o", "output/01_tosa.mlir"]
         now = target.stat().st_mtime
         os.utime(other, (now - 100, now - 100))
         fresh = _make_dry_run(exp_dir, *old, _LCS_OUTPUT[esp_mode], *args, env=env)
@@ -638,36 +702,45 @@ class TestEspModes:
 
     @_needs_make
     @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
-    @pytest.mark.parametrize("selected", ["default", "LCS_TRANSFORM"])
+    @pytest.mark.parametrize("selected", ["default", "given"])
     def test_the_transform_library_in_use_is_a_prerequisite(
         self, tmp_path: Path, esp_mode: str, selected: str
     ) -> None:
-        """An edited transform library regenerates the hardware: the default one, or the one LCS_TRANSFORM names."""
+        """An edited transform library regenerates the hardware: the default one, or the one given to init."""
+        scripts = _private_scripts(tmp_path)
+        library = scripts / "lcs" / "transform.mlir"
+        given = None
+        if selected == "given":
+            given = tmp_path / "custom-transform.mlir"
+            shutil.copy(library, given)
         base = _make_base_dir(tmp_path)
         exp_dir = _run_scaffold(
-            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode,
+            esp_transform_file=str(given) if given else None,
         )
-        scripts = _private_scripts(tmp_path)
         args = [f"SCRIPTS_DIR={scripts}"]
-        library = scripts / "lcs" / "transform.mlir"
-        if selected == "LCS_TRANSFORM":
-            library = tmp_path / "custom-transform.mlir"
-            shutil.copy(scripts / "lcs" / "transform.mlir", library)
-            args.append(f"LCS_TRANSFORM={library}")
         fresh, stale = _regenerated_when_newer(
-            exp_dir, _LCS_OUTPUT[esp_mode], library, *args, default_plugin=True
+            exp_dir, _LCS_OUTPUT[esp_mode], given or library, *args, default_plugin=True
         )
         assert not fresh
         assert stale
-        if selected == "LCS_TRANSFORM":
+        if given:
+            assert f"--transform-file {given}" in _make_dry_run(exp_dir, *args, default_plugin=True)
             # The default library is then not an input: re-dating it changes nothing.
-            os.utime(library, (0, 0))
+            os.utime(given, (0, 0))
             fresh, stale = _regenerated_when_newer(
-                exp_dir, _LCS_OUTPUT[esp_mode], scripts / "lcs" / "transform.mlir", *args,
-                default_plugin=True,
+                exp_dir, _LCS_OUTPUT[esp_mode], library, *args, default_plugin=True,
             )
             assert not fresh
             assert not stale
+
+    def test_a_missing_transform_library_is_an_error(self, tmp_path: Path) -> None:
+        base = _make_base_dir(tmp_path)
+        with pytest.raises(ValueError, match="does not exist"):
+            _run_scaffold(
+                base, output_dir="e", backend="esp", stage="llvm",
+                esp_transform_file=str(tmp_path / "missing.mlir"),
+            )
 
     @_needs_make
     def test_the_binary_stage_links_on_every_request(self, tmp_path: Path) -> None:
@@ -788,185 +861,89 @@ class TestEspModes:
         fragment = (scripts / "mkinc/ll_to_riscv.mk").read_text()
         assert "runtime-sources" not in fragment and "$(wildcard $(sort" not in fragment
 
-    @_needs_make
-    @pytest.mark.parametrize(
-        "variable", ["MLIR_PLUGIN_PATH", "SODAP_TOSA_PLUGIN", "LCS_TRANSFORM", "LCS_COMPUTE_LANES"]
-    )
-    def test_a_changed_path_or_value_changes_the_option_stamp(
-        self, tmp_path: Path, variable: str
-    ) -> None:
-        """The stamp the outputs depend on records option values and the paths of the transform and the plugins.
+    def test_the_native_host_needs_a_host(self, tmp_path: Path) -> None:
+        """Without host.ll the script stops and says so, and writes no library."""
+        from benches import REPO_ROOT
 
-        Two files with equal dates under different paths are different inputs;
-        only the stamp can tell make so.
-        """
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
-        scripts = _private_scripts(tmp_path)
-        stamp = exp_dir / "output/esp/lcs-options"
-        values = []
-        for name in ("a", "b"):
-            if variable == "LCS_COMPUTE_LANES":
-                values.append({"a": "16", "b": "32"}[name])
-                continue
-            other = tmp_path / name / "file"
-            other.parent.mkdir()
-            other.touch()
-            values.append(str(other))
-
-        def build(value: str) -> tuple[str, int]:
-            clean = {k: v for k, v in os.environ.items()
-                     if not k.startswith("LCS_") and k not in _PLUGIN_VARIABLES}
-            subprocess.run(
-                ["make", "output/esp/lcs-options", f"SCRIPTS_DIR={scripts}", f"{variable}={value}"],
-                cwd=exp_dir, env=clean, check=True, capture_output=True,
-            )
-            return stamp.read_text(), stamp.stat().st_mtime_ns
-
-        first = build(values[0])
-        again = build(values[0])
-        assert again == first, "an unchanged configuration must not touch the stamp"
-        changed = build(values[1])
-        assert changed[0] != first[0]
-        assert values[1] in changed[0]
-
-    @pytest.mark.parametrize(
-        ("esp_mode", "advertised"), [("single-kernel", True), ("reusable", False)]
-    )
-    def test_init_offers_profiling_only_where_it_exists(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], esp_mode: str, advertised: bool
-    ) -> None:
-        """The reusable-mode host has no profiling counters, and the option parser rejects the request."""
-        base = _make_base_dir(tmp_path)
-        _run_scaffold(base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode)
-        assert ("LCS_PROFILE=true" in capsys.readouterr().out) == advertised
+        result = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts/lcs/native_host.sh"), str(tmp_path)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode != 0
+        assert "host.ll not found" in result.stderr
+        assert not (tmp_path / "native.so").exists()
 
     @_needs_make
     @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
-    def test_make_passes_only_the_options_that_are_set(
+    def test_make_passes_the_options_given_to_init(
         self, tmp_path: Path, esp_mode: str
     ) -> None:
-        """Each LCS_* Make variable becomes its option, on the command line."""
+        """Each option given to init reaches the script as an option, values as given."""
+        options = (
+            {"esp_compute_lanes": 32, "esp_profile": True, "esp_tile_sizes": "[[40, 220, 30], [40, 220]]"}
+            if esp_mode == "single-kernel"
+            else {"esp_gemm_lanes": 16, "esp_fold_conv_affine": True, "esp_gemm_tile_sizes": "[[128, 64, 64]]"}
+        )
         base = _make_base_dir(tmp_path)
         exp_dir = _run_scaffold(
-            base,
-            output_dir="e",
-            backend="esp",
-            stage="llvm",
-            esp_mode=esp_mode,
-            esp_schedule="serial-tasks",
+            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode,
+            esp_schedule="serial-tasks", esp_options={"esp_plm_bytes": 65536, **options},
         )
 
-        command = _lowering_command(
-            _make_dry_run(
-                exp_dir,
-                "LCS_COMPUTE_LANES=32",
-                "LCS_PLM_BYTES=65536",
-                "LCS_PROFILE=true",
-                "LCS_GEMM_LANES=16",
-            )
-        )
-        assert command[3:] == [
-            "--mode",
-            esp_mode,
-            "--schedule",
-            "serial-tasks",
-            "--compute-lanes",
-            "32",
-            "--plm-bytes",
-            "65536",
-            "--profile",
-            "true",
-            "--gemm-lanes",
-            "16",
-        ]
-        assert not any("LCS_" in word for word in command)
+        command = _lowering_command(_make_dry_run(exp_dir))
+        expected = ["--mode", esp_mode, "--schedule", "serial-tasks", "--plm-bytes", "65536"]
+        if esp_mode == "single-kernel":
+            expected += ["--compute-lanes", "32", "--tile-sizes", "[[40, 220, 30], [40, 220]]", "--profile", "true"]
+        else:
+            expected += ["--gemm-lanes", "16", "--gemm-tile-sizes", "[[128, 64, 64]]", "--fold-conv-affine", "true"]
+        assert command[3:-2] == expected
 
     @_needs_make
-    def test_make_takes_the_schedule_from_the_command_line_and_the_environment(
+    def test_neither_the_environment_nor_the_command_line_changes_the_options(
         self, tmp_path: Path
     ) -> None:
-        """scripts/run_polybench.sh sets LCS_SCHEDULE in make's environment."""
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
-
-        from_command_line = _make_dry_run(exp_dir, "LCS_SCHEDULE=serial-tasks")
-        from_environment = _make_dry_run(exp_dir, env={"LCS_SCHEDULE": "serial-tasks"})
-
-        for dry_run in (from_command_line, from_environment):
-            assert _lowering_command(dry_run)[5:] == ["--schedule", "serial-tasks"]
-
-    @_needs_make
-    @pytest.mark.parametrize(
-        ("esp_mode", "variable", "option", "sizes"),
-        [
-            ("single-kernel", "LCS_TILE_SIZES", "--tile-sizes", "[[40, 220, 30], [40, 220]]"),
-            ("reusable", "LCS_GEMM_TILE_SIZES", "--gemm-tile-sizes", "[[128, 64, 64]]"),
-            ("reusable", "LCS_CONV_TILE_SIZES", "--conv-tile-sizes", "[[1, 128, 64, 64]]"),
-            ("reusable", "LCS_ADD_TILE_SIZES", "--add-tile-sizes", "[[1, 4096]]"),
-        ],
-    )
-    def test_make_passes_tile_sizes_as_one_argument(
-        self, tmp_path: Path, esp_mode: str, variable: str, option: str, sizes: str
-    ) -> None:
-        """Tile sizes are given as the compiler reports them, spaces and brackets included.
-
-        They must reach the script as one word: unquoted, the shell would split
-        them at the spaces and could expand the brackets as a pattern.
-        """
+        """Another option is another experiment: make cannot be told otherwise."""
         base = _make_base_dir(tmp_path)
         exp_dir = _run_scaffold(
-            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
+            base, output_dir="e", backend="esp", stage="verilog",
+            device="xc7vx485t-2ffg1761", clock_period=20.0,
         )
-
-        command = _lowering_command(_make_dry_run(exp_dir, f"{variable}={sizes}"))
-        assert command[5:] == [option, sizes]
-
-    @_needs_make
-    def test_fragment_does_not_export_its_variables(self, tmp_path: Path) -> None:
-        """An LCS_* variable must not reach the script through the environment.
-
-        Make exports the variables of its command line and of its own
-        environment to every recipe unless told otherwise, and tosa_to_lcs.sh
-        refuses to run with one set.
-        """
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
-        (exp_dir / "probe.mk").write_text(
-            "include Makefile\nprobe:\n\t@env | grep '^LCS_' || true\n"
+        tried = {
+            "ESP_LOWERING_OPTIONS": "--mode reusable",
+            "LCS_SCHEDULE": "serial-tasks",
+            "ESP_HLS_OPTIONS": "--device other",
+            "BAMBU_DEVICE": "other",
+            "BAMBU_CLOCK_PERIOD": "3",
+        }
+        plain = _make_dry_run(exp_dir, "output/esp/baseline/06_verilog.v")
+        from_environment = _make_dry_run(exp_dir, "output/esp/baseline/06_verilog.v", env=tried)
+        from_command_line = _make_dry_run(
+            exp_dir, "output/esp/baseline/06_verilog.v", *(f"{k}={v}" for k, v in tried.items())
         )
-
-        result = subprocess.run(
-            ["make", "-f", "probe.mk", "probe", "LCS_SCHEDULE=serial-tasks"],
-            cwd=exp_dir,
-            env={**os.environ, "LCS_PROFILE": "true"},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert result.stdout == ""
+        assert from_environment == plain
+        assert from_command_line == plain
+        assert "--mode single-kernel" in plain
+        assert "forward_kernel --device xc7vx485t-2ffg1761 --clock-period 20.0" in plain
 
     def test_removed_variables_are_gone(self) -> None:
-        """The fragment names no option the script no longer has."""
+        """The fragment and the template name no option variable: the options are fixed by init."""
         from benches import REPO_ROOT
 
         fragment = (REPO_ROOT / "scripts" / "mkinc" / "ll_to_riscv.mk").read_text()
+        template = (REPO_ROOT / "sb_cli" / "templates" / "Makefile.tmpl").read_text()
         for name in (
-            "LCS_OUTSTANDING_LOADS",
-            "LCS_SEQUENTIAL",
-            "LCS_OVERLAP",
-            "LCS_DMA_ABI",
-            "LCS_DMA_WORD_STRIDE",
-            "LCS_REGISTER_BLOCK",
-            "LCS_BANK_LOCAL",
-            "LCS_FP_UNITS",
-            "LCS_REUSABLE_GEMM",
-            "LCS_GEMM_TILE_M",
-            "LCS_GEMM_TILE_N",
-            "LCS_GEMM_TILE_K",
-            "LCS_GEMM_SCHEDULE",
+            "LCS_OPTION",
+            "LCS_SCHEDULE",
+            "LCS_PROFILE",
+            "LCS_TILE_SIZES",
+            "LCS_TRANSFORM",
+            "lcs-options",
+            "bambu-options",
+            "BAMBU_DEVICE=",
+            "unexport",
         ):
             assert name not in fragment
+            assert name not in template
 
 
 # ---------------------------------------------------------------------------
@@ -2407,13 +2384,12 @@ class TestTransformSchedules:
             "change-location-exposed-ports",
             "hw-counters",
         ]
-        # These schedules cover the upstream PolyBench kernels. Additional
-        # validation apps (e.g. gemmreuse) use their own lowering path.
-        kernels = {
-            "atax", "bicg", "doitgen", "gemm", "gemver", "gesummv", "mvt",
-            "symm", "syr2k", "syrk", "threemm", "trmm", "twomm",
-        }
-        assert kernels <= set(catalog.available())
+        # The schedules cover the PolyBench suite; the other suites have none.
+        kernels = [
+            name for name, bench in catalog.available().items()
+            if ".PolyBenchPyTorch." in bench.package
+        ]
+        assert len(kernels) == 13
         for kernel in kernels:
             for recipe in recipes:
                 path = resolve_schedule(
@@ -2513,3 +2489,26 @@ class TestLcsArtifacts:
         assert "#define TD_OUT_N   80" in text
         assert "td_out, (td_out + " in text
         assert "single-output kernels only" not in text
+
+    def test_fixture_holds_the_inputs_and_the_result(self, tmp_path: Path) -> None:
+        """--emit-fixture writes what examples/esp-validation/native-dma/capture.py reads."""
+        import json
+        import sys
+
+        import numpy as np
+
+        base = _make_base_dir(tmp_path)
+        exp = _run_scaffold(base, output_dir="fixture", benchmark_name="gemm")
+        out = tmp_path / "fixture"
+        subprocess.run(
+            [sys.executable, str(exp / "torchscript.py"), "--emit-fixture", str(out)],
+            check=True, capture_output=True, text=True,
+        )
+        spec = json.loads((out / "fixture.json").read_text())
+        args = [np.fromfile(out / a["file"], dtype="<f4") for a in spec["arguments"]]
+        assert [a.size for a in args] == [a["elements"] for a in spec["arguments"]]
+        alpha, beta, c, a, b = args
+        expected = alpha[0] * a.reshape(20, 30) @ b.reshape(30, 25) + beta[0] * c.reshape(20, 25)
+        reference = np.fromfile(out / "reference.bin", dtype="<f4")
+        assert spec["outputs"] == reference.size == 500
+        np.testing.assert_allclose(reference, expected.ravel(), rtol=1e-5)

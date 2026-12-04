@@ -7,13 +7,13 @@
 #   backend       default esp
 #   stage         default llvm
 #
-# Each kernel gets benches/experiments/<kernel>-<dataset>-<backend>-<stage>.
-# An experiment that already exists is rebuilt rather than scaffolded again.
-# Each kernel is built with both schedules (LCS_SCHEDULE, see docs/ESPFlow.md).
-# Each run builds in output/esp, then moves it to output/esp_overlap or
-# output/esp_serial_tasks; a second run moves that back first, so make only
-# redoes what is stale. The make output of each run goes to make.log
-# in its experiment directory.
+# The esp backend builds each kernel in single-kernel mode with both schedules,
+# as two experiments, benches/experiments/<kernel>-<dataset>-esp-<stage>-<schedule>:
+# the schedule is an option of sb-cli init, fixed in the experiment's Makefile
+# (docs/ESPFlow.md). Another backend gets one experiment per kernel,
+# <kernel>-<dataset>-<backend>-<stage>. An experiment that already exists is
+# rebuilt rather than scaffolded again; make only redoes what is stale. The make
+# output goes to make.log in the experiment directory.
 
 set -u -o pipefail
 
@@ -30,69 +30,50 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PIXI="pixi run --manifest-path $REPO_DIR/pixi.toml"
 EXPERIMENTS="$REPO_DIR/benches/experiments"
 
-KERNELS=$($PIXI sb-cli list | awk '{print $1}')
+# PolyBench kernels only: the catalog also holds benches/cnn and benches/operator_reuse.
+KERNELS=$($PIXI sb-cli list | awk '$2 ~ /PolyBenchPyTorch/ {print $1}')
 [ -n "$KERNELS" ] || { echo "sb-cli list returned no kernels" >&2; exit 1; }
 
 # Catalog kernels the esp backend does not lower (docs/ESPFlow.md, "Known limitations"). They are skipped and
-# listed, so that a failure in the summary is a regression. RUN_POLYBENCH_ALL=1 builds them anyway.
-ESP_UNSUPPORTED="bicg gemmreuse gemver mvt"
-SKIPPED=()
-
-# Build $DIR with the environment "$@" into output/$1.
-build() {
-  local out="$DIR/output/$1" esp="$DIR/output/esp"
-  shift
-  [ -d "$out" ] && [ ! -e "$esp" ] && mv -T "$out" "$esp"
-  if ! (cd "$DIR" && env "$@" $PIXI make > make.log 2>&1); then
-    tail -5 "$DIR/make.log" >&2
-    return 1
-  fi
-  # A leftover output/esp (a failed run) kept the old $out in place.
-  mv -T "$esp" "$out" || { echo "built, but $out is in the way: the build is in $esp" >&2; return 1; }
-}
+# listed, so that a failure in the summary is a regression.
+ESP_UNSUPPORTED="bicg gemver mvt"
+if [ "$BACKEND" = esp ]; then SCHEDULES="overlap serial-tasks"; else SCHEDULES="-"; fi
 
 PASSED=()
-PASSED_SERIAL=()
 FAILED=()
-FAILED_SERIAL=()
+SKIPPED=()
 for KERNEL in $KERNELS; do
-  NAME="$KERNEL-$DATASET-$BACKEND-$STAGE"
-  DIR="$EXPERIMENTS/$NAME"
-  if [ "$BACKEND" = esp ] && [ "${RUN_POLYBENCH_ALL:-0}" != 1 ] && [[ " $ESP_UNSUPPORTED " == *" $KERNEL "* ]]; then
-    echo "=== $NAME: skipped, not supported by the esp backend"
+  if [ "$BACKEND" = esp ] && [[ " $ESP_UNSUPPORTED " == *" $KERNEL "* ]]; then
+    echo "=== $KERNEL: skipped, not supported by the esp backend"
     SKIPPED+=("$KERNEL")
     continue
   fi
-  echo "=== $NAME"
-
-  if [ ! -e "$DIR" ] && ! $PIXI sb-cli init --benchmark_name "$KERNEL" \
-      --dataset "$DATASET" --backend "$BACKEND" --stage "$STAGE" \
-      --output_dir "$NAME" --device xc7vx485t-2ffg1761 --clock_period 20.0 ; then
-    FAILED+=("$KERNEL (init)")
-    continue
-  fi
-
-  echo "===   Running LCS_SCHEDULE=overlap"
-  if build esp_overlap LCS_SCHEDULE=overlap; then
-    PASSED+=("$KERNEL")
-  else
-    FAILED+=("$KERNEL")
-  fi
-
-  echo "===   Running LCS_SCHEDULE=serial-tasks"
-  if build esp_serial_tasks LCS_SCHEDULE=serial-tasks; then
-    PASSED_SERIAL+=("$KERNEL")
-  else
-    FAILED_SERIAL+=("$KERNEL")
-  fi
+  for SCHEDULE in $SCHEDULES; do
+    NAME="$KERNEL-$DATASET-$BACKEND-$STAGE"
+    ESP_ARGS=()
+    if [ "$SCHEDULE" != - ]; then
+      NAME="$NAME-$SCHEDULE"
+      ESP_ARGS=(--esp_mode single-kernel --esp_schedule "$SCHEDULE")
+    fi
+    DIR="$EXPERIMENTS/$NAME"
+    echo "=== $NAME"
+    if [ ! -e "$DIR" ] && ! $PIXI sb-cli init --benchmark_name "$KERNEL" \
+        --dataset "$DATASET" --backend "$BACKEND" --stage "$STAGE" "${ESP_ARGS[@]}" \
+        --output_dir "$NAME" --device xc7vx485t-2ffg1761 --clock_period 20.0; then
+      FAILED+=("$NAME (init)")
+      continue
+    fi
+    if (cd "$DIR" && $PIXI make > make.log 2>&1); then
+      PASSED+=("$NAME")
+    else
+      tail -5 "$DIR/make.log" >&2
+      FAILED+=("$NAME")
+    fi
+  done
 done
 
 echo
-echo "Passed overlap (${#PASSED[@]}): ${PASSED[*]:-}"
-echo "Failed overlap (${#FAILED[@]}): ${FAILED[*]:-}"
-echo
-echo "Passed serial-tasks (${#PASSED_SERIAL[@]}): ${PASSED_SERIAL[*]:-}"
-echo "Failed serial-tasks (${#FAILED_SERIAL[@]}): ${FAILED_SERIAL[*]:-}"
-echo
+echo "Passed (${#PASSED[@]}): ${PASSED[*]:-}"
+echo "Failed (${#FAILED[@]}): ${FAILED[*]:-}"
 echo "Skipped, not supported by the esp backend (${#SKIPPED[@]}): ${SKIPPED[*]:-}"
-[ "${#FAILED[@]}" -eq 0 ] && [ "${#FAILED_SERIAL[@]}" -eq 0 ]
+[ "${#FAILED[@]}" -eq 0 ]

@@ -36,7 +36,7 @@ for kind in conv add gemm; do
   # constraint file of the budgeted flows and rejects an empty one, so state the absence of a budget with its marker.
   echo '# unbudgeted' > bambu_fp_constraints.txt
   if [[ ${NN_SYNTHESIZE:-1} == 1 ]]; then
-    BAMBU_DEVICE=${BAMBU_DEVICE:-xc7vx485t-2ffg1761} BAMBU_CLOCK_PERIOD=${BAMBU_CLOCK_PERIOD:-20} \
-      "$repo/scripts/ll_to_verilog_esp_version.sh" accelerator.ll "${kind}_kernel"
+    "$repo/scripts/ll_to_verilog_esp_version.sh" accelerator.ll "${kind}_kernel" \
+      --device "${BAMBU_DEVICE:-xc7vx485t-2ffg1761}" --clock-period "${BAMBU_CLOCK_PERIOD:-20}"
   fi
 done

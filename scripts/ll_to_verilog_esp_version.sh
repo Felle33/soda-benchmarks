@@ -2,14 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-  echo "Usage: $0 <input.ll> <top-fname>" >&2
-  exit 1
-fi
-
+usage="Usage: $0 <input.ll> <top-fname> [--device <bambu device>] [--clock-period <ns>]"
+[ "$#" -ge 2 ] || { echo "$usage" >&2; exit 1; }
 INPUT=$(realpath "$1")
 DIRNAME_INPUT="$(dirname "${INPUT}")"
 TOP_FNAME="$2"
+shift 2
+device=; clock_period=10  # Bambu's own default clock period
+while (($#)); do
+  [[ $# -ge 2 ]] || { echo "$usage" >&2; exit 1; }
+  case $1 in
+    --device) device=$2 ;;
+    --clock-period) clock_period=$2 ;;
+    *) echo "Unknown option: $1"$'\n'"$usage" >&2; exit 1 ;;
+  esac
+  shift 2
+done
 BAMBU=${BAMBU_BIN:-bambu}
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$SCRIPT_DIR/check_docker.sh"
@@ -22,8 +30,8 @@ cp "$DIRNAME_INPUT/architecture.xml" architecture.xml
 args=(accelerator.ll --architecture-xml=architecture.xml
   --top-fname="$TOP_FNAME" --compiler=I386_CLANG19
   --generate-interface=INFER --generate-components=separate
-  --clock-period="${BAMBU_CLOCK_PERIOD:-10}" --no-clean -v3)
-if [[ -n ${BAMBU_DEVICE:-} ]]; then args+=(--device="$BAMBU_DEVICE"); fi
+  --clock-period="$clock_period" --no-clean -v3)
+if [[ -n $device ]]; then args+=(--device="$device"); fi
 # The compiler emits complete Bambu constraint arguments, one per line (-C=...), in bambu_fp_constraints.txt.
 # Do not recompute a hardware budget in shell or Python. The file must exist and must say what it means:
 #   - one or more -C= lines: the arithmetic budget of the design;

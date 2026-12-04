@@ -9,18 +9,18 @@ benchmark needs its own generated IP and matching ESP SoC/bitstream.
 See [the local LCS validation report](ESPLCSValidation.md) for the tested MINI
 subset, remaining failures and the distinction between component and SoC tests.
 
-`sb-cli init --esp_mode reusable` selects the reusable mode instead: one
-run-time-configurable engine per operator family and a host that invokes them.
-[ESPFlow.md](ESPFlow.md) is the guide to both modes, their options and the Make
-variables; [ESPReusableOperators.md](ESPReusableOperators.md) records the design
-of the invocation mechanism. The default mode described below retains fixed
-shapes and offsets.
+`--backend esp` requires `--esp_mode`: `single-kernel`, described below, keeps
+fixed shapes and offsets; `reusable` generates one run-time-configurable engine
+per operator family and a host that invokes them. [ESPFlow.md](ESPFlow.md) is
+the guide to both modes and their `sb-cli init` options;
+[ESPReusableOperators.md](ESPReusableOperators.md) records the design of the
+invocation mechanism.
 
 ```sh
 sb-cli init --benchmark_name gemm --dataset MINI --dtype float32 \
-  --flow transformed --backend esp --stage object \
+  --flow transformed --backend esp --esp_mode single-kernel --esp_profile --stage object \
   --device xc7vx485t-2ffg1761 --clock_period 20 --output_dir gemm_lcs
-make -C benches/experiments/gemm_lcs LCS_PROFILE=true object cpu-baseline-object
+make -C benches/experiments/gemm_lcs object cpu-baseline-object
 ```
 
 The container needs the plugin built and `MLIR_PLUGIN_PATH`/`SODAP_DIR` set as
@@ -48,7 +48,7 @@ the generated CPU implementation, not a tuned BLAS library. The generated HLS
 C testbench precedes DMA conversion and does not have the stream-top ABI, so the
 new HLS target deliberately does not pass it to `--generate-tb`.
 
-`LCS_PROFILE=true` inserts whole-function calls to `esp_prof_begin/end(7)` in
+`--esp_profile` inserts whole-function calls to `esp_prof_begin/end(7)` in
 both host variants, and measures allocation (5), packing (1), accelerator
 start/wait (2) and unpacking (3) in the offload. The application retains its
 outer timer (0); it does not nest the same profiler ID. The whole offload
@@ -57,7 +57,7 @@ work such as cache handling, where applicable. Compare region 7, or the outer
 region 0, between the two applications on the same ESP processor/clock/cache
 configuration. Comparing just region 2 against the CPU excludes offload overhead.
 Native runs report nanoseconds; RISC-V runs report cycles. Native times are not
-FPGA speedup measurements. Changing `LCS_PROFILE` rebuilds the generated hosts.
+FPGA speedup measurements. Profiling on and off are two experiments.
 
 The DMA layout is the packed 64-bit one: two 32-bit values per beat, with
 beat-aligned row strides. The host and the accelerator are generated together
