@@ -6,7 +6,7 @@ Both H = A @ B and Y = H @ W are returned so the intermediate is checked.
 import torch
 import torch.nn as nn
 
-from benches.PolyBenchPyTorch.linear_algebra.utils import (
+from benches.operator_reuse.utils import (
     generate_mlir, get_dataset_dimensions as _dimensions, make_parser,
     resolve_dtype,
 )

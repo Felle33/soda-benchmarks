@@ -7,6 +7,7 @@ Dataset: $dataset, Dtype: $dtype
 Usage:
     python torchscript.py                          # write output/01_tosa.mlir
     python torchscript.py --emit-testdata out.h    # write the test data header
+    python torchscript.py --emit-fixture DIR       # write inputs, result, fixture.json
 """
 
 import argparse
@@ -158,6 +159,43 @@ def emit_testdata(path: str, arg_order: list[int] | None = None) -> None:
     print(f"Test data written to {path}")
 
 
+def emit_fixture(directory: str) -> None:
+    """Write the FP32 inputs, the PyTorch result and fixture.json into `directory`.
+
+    The inputs are written before the model runs, so a kernel that updates an
+    input in place cannot change them.
+    """
+    import json
+    from pathlib import Path
+
+    dims = get_dataset_dimensions("$kernel_name", "$dataset")
+    model = $kernel_class(**dims)
+    inputs = init_array(**dims, dtype=torch.float32)
+    out = Path(directory)
+    out.mkdir(parents=True, exist_ok=True)
+    arguments = []
+    for i, x in enumerate(inputs):
+        path = out / f"arg{i}.bin"
+        path.write_bytes(x.detach().contiguous().numpy().astype("<f4").tobytes())
+        arguments.append({"file": path.name, "shape": list(x.shape), "elements": x.numel()})
+    with torch.no_grad():
+        result = model(*(x.clone() for x in inputs))
+    if not isinstance(result, torch.Tensor):
+        raise SystemExit("--emit-fixture supports kernels with one result")
+    (out / "reference.bin").write_bytes(result.detach().contiguous().numpy().astype("<f4").tobytes())
+    spec = {
+        "kernel": "$kernel_name",
+        "dataset": "$dataset",
+        "arguments": arguments,
+        "outputs": result.numel(),
+        "output_shape": list(result.shape),
+        "atol": 1e-3,
+        "rtol": 1e-4,
+    }
+    (out / "fixture.json").write_text(json.dumps(spec, indent=2) + "\n")
+    print(f"Fixture written to {out}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -165,6 +203,15 @@ def main() -> None:
         metavar="PATH",
         default=None,
         help="Write the cpu/esp test data C header instead of the TOSA MLIR",
+    )
+    parser.add_argument(
+        "--emit-fixture",
+        metavar="DIR",
+        default=None,
+        help=(
+            "Write the inputs (arg<i>.bin), the PyTorch result (reference.bin) and "
+            "fixture.json into DIR, for the RTL test of examples/esp-validation/native-dma"
+        ),
     )
     parser.add_argument(
         "--arg-order",
@@ -179,6 +226,10 @@ def main() -> None:
     # with the output path and --dialect=tosa, which predate this parser and are
     # ignored here (OUT_PATH and the dialect are baked in by sb-cli).
     args, _ = parser.parse_known_args()
+
+    if args.emit_fixture:
+        emit_fixture(args.emit_fixture)
+        return
 
     if args.emit_testdata:
         order = None

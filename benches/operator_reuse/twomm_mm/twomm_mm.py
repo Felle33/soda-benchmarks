@@ -1,9 +1,7 @@
 """twomm without its elementwise ops: D = (A @ B) @ C.
 
-Not an upstream PolyBench kernel: two matmuls in series, the case of one tile
-per operator (docs/ESPTilePerOperatorPlan.md). Same dimensions and data as
-twomm; --ni/--nj/--nk/--nl override them (all equal: both matmuls have one
-shape).
+Two matmuls in series, the case of one tile per operator. Same dimensions and
+data as twomm; --ni/--nj/--nk/--nl override them.
 """
 import torch
 import torch.nn as nn
@@ -11,7 +9,7 @@ import torch.nn as nn
 from benches.PolyBenchPyTorch.linear_algebra.kernels.twomm.twomm import (
     init_array as _twomm_init_array,
 )
-from benches.PolyBenchPyTorch.linear_algebra.utils import (
+from benches.operator_reuse.utils import (
     generate_mlir, get_dataset_dimensions as _dimensions, make_parser,
     resolve_dtype,
 )
