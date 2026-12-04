@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Compare the same generated IP with thin/buffered native-DMA adapters."""
+"""Simulate a generated IP behind the native-DMA adapter on a captured memory image."""
 import argparse,hashlib,json,re,shutil,subprocess,time
 from pathlib import Path
 p=argparse.ArgumentParser();p.add_argument('kernel_directory',type=Path)
 p.add_argument('--variant',choices=['overlap','nonoverlap'],default='overlap')
-p.add_argument('--wrapper',choices=['thin','buffered'],default='thin')
 a=p.parse_args();root=a.kernel_directory.resolve();here=Path(__file__).resolve().parent
-rtl=root/a.variant/'bambu_syn';out=root/'components'/a.variant/a.wrapper
+rtl=root/a.variant/'bambu_syn';out=root/'components'/a.variant
 out.mkdir(parents=True,exist_ok=True)
 assert json.loads((root/'capture/result.json').read_text())['status']=='PASS'
 import importlib.util
 spec=importlib.util.spec_from_file_location('contract',here.parents[2]/'scripts/lcs/native_dma_contract.py')
 contract=importlib.util.module_from_spec(spec);spec.loader.exec_module(contract)
-wrapper=contract.select(root/a.variant,a.wrapper)
+wrapper=contract.select(root/a.variant)
 for name in ('initial.hex','expected.hex','mask.hex','parameters.svh'):shutil.copy2(root/'capture'/name,out/name)
 for f in rtl.glob('*.mem'):shutil.copy2(f,out/f.name)
-tb=(here.parent/'generated-lcs/dma64_tb.sv').read_text()
+tb=(here/'dma64_tb.sv').read_text()
 tb=tb.replace(',\n                         .WRITE_BUFFER_BEATS(WRITE_BUFFER_BEATS)','')
 tb=tb.replace('error_value>TOL','error_value>(TOL+0.0001*((fp32(gold[i])<0)?-fp32(gold[i]):fp32(gold[i])))')
 (out/'tb.sv').write_text(tb)
 sources=[rtl/'forward_kernel.v',rtl/'panda_libtech.v',wrapper,out/'tb.sv']
 sha=lambda q:hashlib.sha256(q.read_bytes()).hexdigest()
-record={'status':'RUNNING','variant':a.variant,'wrapper':a.wrapper,
+record={'status':'RUNNING','variant':a.variant,
         'sources':{str(q):sha(q) for q in sources},
         'vectors':{n:sha(out/n) for n in ('initial.hex','expected.hex','mask.hex','parameters.svh')}}
 start=time.monotonic()
@@ -42,4 +41,4 @@ except Exception as exc:
 finally:
  record['seconds']=time.monotonic()-start
  (out/'result.json').write_text(json.dumps(record,indent=2)+'\n')
- print(record['status'],root.name,a.variant,a.wrapper,flush=True)
+ print(record['status'],root.name,a.variant,flush=True)

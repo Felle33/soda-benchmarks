@@ -4,8 +4,7 @@ Status: the opt-in mechanism is implemented in this review branch, based on
 Tommaso's `feature/esp-lcs` at `33266a9`.
 The opt-in path generates multiple host calls and one parameterized GEMM core.
 The broader contract below also records requirements for subsequent optimization.
-See [the validation instructions](../examples/esp-validation/reusable-gemm/README.md)
-for the implemented subset, commands, and evidence.
+See [ESPFlow.md](ESPFlow.md) for the reusable mode and its RTL tests.
 
 Multiple GEMM operations in an algorithm must be able to invoke one physical
 accelerator with different dimensions and operand locations. Parameter
@@ -190,12 +189,12 @@ two, or ten devices is a subsequent optimization.
 
 | Component | Implementation |
 | --- | --- |
-| Frontend pipeline | Bufferize and preserve individual matmuls; generate host and hardware separately. The original driver script was retired; [`scripts/reusable_nn`](../scripts/reusable_nn) invokes these passes, and [`docs/ESPFlow.md`](ESPFlow.md) describes the current reusable mode |
+| Frontend pipeline | Bufferize and preserve individual matmuls; generate host and hardware separately. [`docs/ESPFlow.md`](ESPFlow.md) describes the reusable mode that runs these passes |
 | [Host isolation](../examples/soda-plugins/lib/sodap/Conversion/LinalgToESPRuntime/ReusableGemmToESP.cpp) | Emit an explicit instance handle, shared arena lifetime, and one attributed call per matmul; no tile options |
 | [Hardware generation](../examples/soda-plugins/lib/sodap/Conversion/LinalgToESPRuntime/GenerateReusableGemm.cpp) | Generate runtime loop bounds and DMA addresses, fixed local tiles, and bounds handling for tails |
 | [Runtime](../examples/soda-plugins/lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp) | Validate descriptors, encode configuration, launch and acknowledge sequential invocations on one instance |
 | [Shared ABI](../examples/soda-plugins/include/sodap/ExecutionEngine/ReusableGemmABI.h) | Define one versioned header for the compiler and runtime |
-| [ESP adapter](../examples/esp-validation/generated-gemm/sqr_bambu_basic_dma64.sv) | Carry the header and matrix traffic through the existing four streams; no extra socket registers |
+| [ESP adapter](../examples/esp-validation/single-kernel/packed_dma64.sv) | Carry the header and matrix traffic through the existing four streams; no extra socket registers |
 
 The descriptor occupies the first 128 bytes of the shared arena. Hardware reads
 and latches it at every launch. Fields use the low word of each DMA64 slot;

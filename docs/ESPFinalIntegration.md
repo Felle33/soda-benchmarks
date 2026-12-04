@@ -61,10 +61,8 @@ flow defaults to `LCS_DMA_WORD_STRIDE=2`: one FP32 value plus one padding word p
 files to the HLS inputs. It prevents accidentally selecting thin with stale
 compiler output; it is not a formal proof for arbitrary modified RTL.
 
-The buffered adapter remains available with `--wrapper buffered` in the Python
-deployment tools or `LCS_WRAPPER=buffered` in `generated-lcs/run-system.sh`.
-Legacy generated-GEMM and reusable-network scripts keep their existing adapter.
-Their custom operator-generation path is not silently switched to thin.
+The buffered adapter was kept at this revision for comparison; it has since
+been removed.
 
 Fixed-kernel `dataflow.launch` and reusable operator dispatch remain distinct:
 the former requires compatible static operand types on repeated calls; the
@@ -157,55 +155,8 @@ hashes and all 20 measured overlap/non-overlap records. Large bitstreams remain
 in place and are hashed, rather than duplicated. SPECTRA/CPU records retain
 their original provenance. New candidate results must use a distinct campaign.
 
-## Reproduce from Tommaso's checkout
+## Reproduce
 
-```bash
-cd /home/tommaso/esp-final-review-20261112/compiler
-source examples/esp-validation/final-review/env.sh
-export SODA_IMAGE=sha256:192a841f6f5cf6d15103725d4cb4c2ed88b275b4ee334a53f158bc9c3aa33ec4
-```
-
-The local payload is `build/final-review`; the licensed simulator/platform
-libraries and generated hardware are local artifacts, not files in this PR.
-Previous worktrees are preserved. The following replay uses the new accelerator,
-new generated host and the unchanged compiled ESP platform:
-
-```bash
-python3 examples/esp-validation/final-review/build-app.py atax
-python3 examples/esp-validation/final-review/run-system.py atax --run atax-review-1
-```
-
-Use a new `--run` name each time. Add `--variant nonoverlap` to replay the
-serialized IP, or `--wrapper buffered` for a controlled adapter comparison.
-The default is overlapping LCS with thin. The software checks all output values;
-logs, source hashes and accelerator cycles go into `build/final-review/systems`.
-
-For a quick component test without ModelSim or a board:
-
-```bash
-python3 examples/esp-validation/native-dma/run-component.py \
-  build/final-review/generated/MINI/atax --wrapper thin
-```
-
-For a fresh compiler build and lower:
-
-```bash
-bash examples/esp-validation/emilia/container.sh cmake --build build/plugin -j2
-bash examples/esp-validation/emilia/container.sh \
-  python3 -c 'from lit.main import main; main()' -j2 -sv build/plugin/test
-bash examples/esp-validation/emilia/container.sh bash scripts/tosa_to_lcs.sh \
-  build/final-review/generated/MINI/atax/01_tosa.mlir build/review-atax
-bash examples/esp-validation/emilia/container.sh env \
-  BAMBU_DEVICE=xc7vx485t-2ffg1761 BAMBU_CLOCK_PERIOD=20 \
-  bash scripts/ll_to_verilog_esp_version.sh build/review-atax/05_hw_acc.ll forward_kernel
-```
-
-`LCS_OVERLAP=false` selects the serialized tiled schedule. `LCS_TILE_SIZES` can
-replay a recorded selection; the default requires no per-kernel overrides.
-The legacy `generated-lcs/run-adapter.sh` expects its older vector layout. Use
-`native-dma/capture.py` and `run-component.py` for this new outlined-host flow.
-
-For review, start with the admission/token lifetime and reuse inference commits,
-then inspect the LARGE 2MM/3MM reports, and finally the tiling policy. Agreement
-on these defaults and the thin adapter is the gate before regenerating LARGE
-bitstreams and rerunning experiment 1.
+The scripts used here (`examples/esp-validation/final-review/`, the generated-LCS
+deployment helpers and the buffered adapter) are removed from later revisions.
+Reproduce at `678b967`, which holds them and `ESPFinalIntegrationResults.json`.

@@ -73,36 +73,6 @@ silently probing the legacy FFN. For the existing validation socket these were
 libraries. An object or successful HLS run does not establish full-system
 correctness.
 
-### Current integration limits
-
-The generated channels carry 32-bit data words and 64-bit requests packed as
-`(word_count << 32) | word_offset`. The existing validation adapter only supports
-aligned, even-word writes to its 64-bit ESP port. Dense GEMM MINI generates
-five-word writes and cannot use that adapter unchanged. Stride 2 resolves this
-geometry by making every transfer start and end at a 64-bit slot boundary. Do
-not round dense lengths or discard lanes: that can corrupt adjacent elements.
-Efficient dense partial writes remain future work. No generated RTL is
-hand-edited by this flow.
-
-The component test below uses the generated RTL and adapter with a 64-bit
-memory model, checks all outputs, inputs and padding, and exercises two
-invocations with backpressure and a 50,000-cycle write-control stall:
-
-```sh
-examples/esp-validation/generated-lcs/run-adapter.sh \
-  benches/experiments/gemm_lcs/output/esp/transformed /tmp/gemm_lcs_adapter
-```
-
-`generated-lcs/run-system.sh output/esp/transformed ESP-root compiled-SoC run-directory`
-reuses the ESP validation SoC with L2/LLC disabled and its `sld,sqr_bambu` socket
-and runs the generated application on its RISC-V processor. Set
-`LCS_SYSTEM_MODE=cpu-baseline` to run the baseline instead, in another fresh run
-directory. It requires ModelSim, the ESP RISC-V libraries/toolchain, and LLD
-(`LD_LLD` selects it). The older installed GNU linker cannot parse Clang 19's
-ISA attributes; the runner uses LLD without modifying the generated object.
-There is no artificial stall by default; `GEMM_STALL=50000` enables a stress
-run that must not be used as a performance measurement.
-
 ## Existing FFN flow
 
 The remainder is historical documentation of the fixed-point FFN path. The

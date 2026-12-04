@@ -2,8 +2,7 @@
 
 The original prototype was validated against the existing Q16.16 FFN accelerator
 on VC707. It began with GEMM; broader PolyBench coverage and known failures are
-recorded below. A separate [generated f32 GEMM example](../examples/esp-validation/generated-gemm/README.md)
-documents the integration of supplied host LLVM IR and Bambu RTL with ESP.
+recorded below.
 The hardware-free checks below are runnable tests, not a newly installed CI job.
 The mock checks the host/runtime interface; it does not compute GEMM.
 

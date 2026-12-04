@@ -308,14 +308,13 @@ This runs Bambu on the hardware LLVM and its `architecture.xml` and writes `bamb
 reusable engine pass `engines/<name>/05_hw_acc.ll`. Without `--clock-period` the script uses Bambu's default of
 10 ns; without `--device`, Bambu's default device. `BAMBU_BIN` selects the Bambu binary.
 The arithmetic budget reaches Bambu from `bambu_fp_constraints.txt`, which the compiler writes beside the
-hardware LLVM (one `-C=` argument per line). The script refuses a design whose file is missing or empty; the
-earlier generators in `scripts/reusable_nn`, which have no budget, write the single line `# unbudgeted`.
+hardware LLVM (one `-C=` argument per line). The script refuses a design whose file is missing or empty.
 Bambu's RTL text is not identical from run to run (internal names and their order vary). Compare designs by the
 hardware LLVM, and check RTL by simulation.
 
 ## RTL test of a single-kernel accelerator
 
-`examples/esp-validation/native-dma` tests one accelerator in RTL against the PyTorch result. `capture.py`
+`examples/esp-validation/single-kernel` tests one accelerator in RTL against the PyTorch result. `capture.py`
 executes the generated host natively, with the tiled kernel in place of the accelerator, compares the output with
 the PyTorch reference and records the DMA memory before and after. `run-component.py` then simulates the Bambu
 RTL behind the DMA adapter on that memory image, without stalls and with the DMA held for 50000 cycles, and
@@ -328,20 +327,20 @@ exp=benches/experiments/gemm_rtl root=/tmp/gemm-rtl
 make -C $exp
 mkdir -p $root && ln -s $(realpath $exp/output/esp/baseline) $root/overlap
 (cd $exp && python torchscript.py --emit-fixture $root/src)
-python3 examples/esp-validation/native-dma/capture.py $root $root/src
-python3 examples/esp-validation/native-dma/run-component.py $root --variant overlap --wrapper thin
+python3 examples/esp-validation/single-kernel/capture.py $root $root/src
+python3 examples/esp-validation/single-kernel/run-component.py $root --variant overlap
 ```
 
 The harness looks for the design in `$root/overlap` whatever its schedule: for the serial schedule change only
 `--esp_schedule serial-tasks`. The results are `$root/capture/result.json` and
-`$root/components/overlap/thin/result.json`, with the cycle counts. `run-component.py` uses Icarus Verilog
+`$root/components/overlap/result.json`, with the cycle counts. `run-component.py` uses Icarus Verilog
 (`iverilog`, `vvp`), which the container image does not have; run that last command where it is installed.
 The other commands need the container.
 
 ## RTL tests of the reusable engines
 
-`examples/esp-validation/networks` holds a Verilator harness that drives one generated engine through the
-unchanged DMA adapter (`examples/esp-validation/native-dma/packed_dma64.sv`), with several invocations of
+`examples/esp-validation/operators` holds a Verilator harness that drives one generated engine through the
+unchanged DMA adapter (`examples/esp-validation/single-kernel/packed_dma64.sv`), with several invocations of
 different shapes on the same RTL. Each test runs twice: without stalls, and with the DMA held for 50000
 cycles before each invocation (`--stalls` changes this).
 
@@ -352,12 +351,12 @@ make -C benches/experiments/residual_rtl
 engines=benches/experiments/residual_rtl/output/esp/baseline/reusable/engines out=/tmp/residual
 
 # Addition: four invocations (odd rows, a tile boundary, ReLU, IEEE special values)
-python3 examples/esp-validation/networks/add_capture.py $out/add-capture
-python3 examples/esp-validation/networks/operator_rtl.py $engines/add_default $out/add-capture $out/add-rtl
+python3 examples/esp-validation/operators/add_capture.py $out/add-capture
+python3 examples/esp-validation/operators/operator_rtl.py $engines/add_default $out/add-capture $out/add-rtl
 
 # Convolution: nine invocations (kernel, stride, padding, channels and activation change)
-python3 examples/esp-validation/networks/conv_capture.py $out/conv-capture
-python3 examples/esp-validation/networks/conv_rtl.py $engines/conv_default $out/conv-capture $out/conv-rtl
+python3 examples/esp-validation/operators/conv_capture.py $out/conv-capture
+python3 examples/esp-validation/operators/conv_rtl.py $engines/conv_default $out/conv-capture $out/conv-rtl
 ```
 
 The capture scripts write the DMA memory image before each invocation, the expected image and a mask of the

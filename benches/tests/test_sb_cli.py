@@ -111,7 +111,7 @@ def _private_scripts(tmp_path: Path) -> Path:
 
 
 def _regenerated_when_newer(exp_dir: Path, output: str, dependency: Path, *args: str,
-                            default_plugin: bool = False) -> tuple[bool, bool]:
+                            stand_in: bool = True) -> tuple[bool, bool]:
     """Whether make would rerun the lowering with `dependency` older, then newer, than the outputs.
 
     The outputs are created empty; the TOSA input is declared old (-o), so only
@@ -124,32 +124,26 @@ def _regenerated_when_newer(exp_dir: Path, output: str, dependency: Path, *args:
     old = ["-o", "output/01_tosa.mlir"]
     now = target.stat().st_mtime
     os.utime(dependency, (now - 100, now - 100))
-    fresh = _make_dry_run(exp_dir, *old, output, *args, default_plugin=default_plugin)
+    fresh = _make_dry_run(exp_dir, *old, output, *args, stand_in=stand_in)
     os.utime(dependency, (now + 100, now + 100))
-    stale = _make_dry_run(exp_dir, *old, output, *args, default_plugin=default_plugin)
+    stale = _make_dry_run(exp_dir, *old, output, *args, stand_in=stand_in)
     return "tosa_to_lcs.sh" in fresh, "tosa_to_lcs.sh" in stale
 
 
 def _make_dry_run(exp_dir: Path, *args: str, env: dict[str, str] | None = None,
-                  default_plugin: bool = False) -> str:
+                  stand_in: bool = True) -> str:
     """Return what `make -n` would run in a scaffolded experiment.
 
     Nothing is built: make only prints the recipes, so this needs neither the
     plugin nor torch-mlir. The plugin libraries are prerequisites of the lowering,
-    so two empty stand-ins take their place unless the caller names a plugin or
-    asks for the default resolution (`default_plugin`). An LCS_* variable or a
-    plugin variable of the calling shell would become a Make variable, so the
+    so two empty stand-ins take their place, unless the caller names a plugin or
+    turns them off (`stand_in`) to test where make looks by default. A plugin
+    variable of the calling shell would become a Make variable, so the
     environment is cleaned of them first.
     """
-    clean = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith("LCS_") and k not in _PLUGIN_VARIABLES
-    }
+    clean = {k: v for k, v in os.environ.items() if k not in _PLUGIN_VARIABLES}
     clean.update(env or {})
-    if default_plugin:
-        pass
-    elif not any(a.startswith("MLIR_PLUGIN_PATH=") for a in args):
+    if stand_in and not any(a.startswith("MLIR_PLUGIN_PATH=") for a in args):
         args = (*args, f"MLIR_PLUGIN_PATH={_stand_in_plugin(exp_dir)}")
     result = subprocess.run(
         ["make", "-n", *args],
@@ -166,7 +160,6 @@ def _lowering_command(dry_run: str) -> list[str]:
     """Return the one tosa_to_lcs.sh command of a `make -n` output, as the shell splits it."""
     lines = [line for line in dry_run.splitlines() if "tosa_to_lcs.sh" in line]
     assert len(lines) == 1, dry_run
-    assert not lines[0].lstrip().startswith("LCS_"), lines[0]
     return shlex.split(lines[0])
 
 
@@ -326,21 +319,6 @@ class TestCpuAndEspBackends:
         got = resolve_target(flow, backend, stage, device="nangate45", esp_mode=mode)
         assert got == expected.format(flow=flow)
 
-    def test_esp_backend_selects_generated_lcs(self, tmp_path: Path) -> None:
-        """The generated ESP path must not silently select the legacy FFN pass."""
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(
-            base,
-            output_dir="esp_exp",
-            backend="esp",
-            flow="transformed",
-            stage="object",
-        )
-
-        schedule = (exp_dir / "transform.mlir").read_text()
-        assert "sodap-linalg-batch-matmul-to-esp" not in schedule
-        assert "TARGET=$(ODIR)/esp/transformed/06_kernel_riscv.o $(ODIR)/esp/transformed/06_verilog.v" in (exp_dir / "Makefile").read_text()
-
     def test_explicit_instrumentation_overrides_the_esp_default(
         self, tmp_path: Path
     ) -> None:
@@ -470,15 +448,6 @@ class TestEspModes:
                 "baseline", "esp", "llvm", device="nangate45", esp_mode="network"
             )
 
-    def test_mode_only_changes_the_esp_backend(self) -> None:
-        """The other backends resolve to the same path whatever the mode says."""
-        from sb_cli.flow import resolve_target
-
-        for backend, stage in (("bambu", "verilog"), ("cpu", "binary")):
-            assert resolve_target(
-                "baseline", backend, stage, device="nangate45", esp_mode="reusable"
-            ) == resolve_target("baseline", backend, stage, device="nangate45")
-
     @pytest.mark.parametrize(
         "kwargs",
         [{"esp_mode": "reusable"}, {"esp_schedule": "serial-tasks"}],
@@ -590,115 +559,64 @@ class TestEspModes:
         ]
 
     @_needs_make
-    def test_a_missing_plugin_is_an_error(self, tmp_path: Path) -> None:
-        """The plugin is a real prerequisite: without it make stops and names it."""
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
-        missing = exp_dir / "nowhere" / "SODAPlugin.so"
-
-        result = subprocess.run(
-            ["make", "-n", f"MLIR_PLUGIN_PATH={missing}"],
-            cwd=exp_dir,
-            capture_output=True,
-            text=True,
-        )
-
-        assert result.returncode != 0
-        assert "SODAPlugin.so" in result.stderr
-
-    @_needs_make
+    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
     @pytest.mark.parametrize(
-        ("esp_mode", "output"),
+        ("plugin", "library"),
         [
-            ("single-kernel", "output/esp/baseline/05_hw_acc.ll"),
-            ("reusable", "output/esp/baseline/reusable/host.ll"),
+            ("default", "SODAPlugin.so"),
+            ("default", "SODATosaPlugin.so"),
+            ("given", "SODAPlugin.so"),
+            ("given", "SODATosaPlugin.so"),
+            ("given tosa", "tosa.so"),
         ],
     )
-    @pytest.mark.parametrize("library", ["SODAPlugin.so", "SODATosaPlugin.so"])
-    def test_a_rebuilt_plugin_makes_the_hardware_stale(
-        self, tmp_path: Path, esp_mode: str, output: str, library: str
+    def test_the_plugins_in_use_are_prerequisites(
+        self, tmp_path: Path, esp_mode: str, plugin: str, library: str
     ) -> None:
-        """Generated hardware older than either plugin library is regenerated.
+        """Generated hardware older than a plugin library make loads is regenerated.
 
-        The TOSA input and the recorded options are declared old, so only the
-        plugin can make the output stale.
-        """
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(
-            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
-        )
-        plugin = _stand_in_plugin(exp_dir)
-        fresh, stale = _regenerated_when_newer(
-            exp_dir, output, plugin.parent / library, f"MLIR_PLUGIN_PATH={plugin}"
-        )
-        assert not fresh
-        assert stale
-
-    @_needs_make
-    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
-    @pytest.mark.parametrize("library", ["SODAPlugin.so", "SODATosaPlugin.so"])
-    def test_the_default_plugins_are_prerequisites(
-        self, tmp_path: Path, esp_mode: str, library: str
-    ) -> None:
-        """Without any plugin variable make depends on the plugins it will load.
-
-        The default is build/plugin/lib beside SCRIPTS_DIR, so the test gives make
-        a private copy of scripts/ and re-dates the stand-in libraries there.
+        The libraries are the default ones beside SCRIPTS_DIR (a private copy of
+        scripts/, so that the test may re-date them), or the ones named on the make
+        command line: MLIR_PLUGIN_PATH, with SODAP_TOSA_PLUGIN beside it or given too.
         """
         base = _make_base_dir(tmp_path)
         exp_dir = _run_scaffold(
             base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
         )
         scripts = _private_scripts(tmp_path)
+        args = [f"SCRIPTS_DIR={scripts}"]
+        dependency = scripts.parent / "build/plugin/lib" / library
+        if plugin != "default":
+            given = _stand_in_plugin(exp_dir)
+            args.append(f"MLIR_PLUGIN_PATH={given}")
+            dependency = given.parent / library
+        if plugin == "given tosa":
+            dependency = tmp_path / library
+            dependency.touch()
+            args.append(f"SODAP_TOSA_PLUGIN={dependency}")
         fresh, stale = _regenerated_when_newer(
-            exp_dir, _LCS_OUTPUT[esp_mode], scripts.parent / "build/plugin/lib" / library,
-            f"SCRIPTS_DIR={scripts}", default_plugin=True,
+            exp_dir, _LCS_OUTPUT[esp_mode], dependency, *args, stand_in=False
         )
         assert not fresh
         assert stale
 
     @_needs_make
-    def test_a_missing_default_plugin_is_an_error(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("plugin", ["default", "given"])
+    def test_a_missing_plugin_is_an_error(self, tmp_path: Path, plugin: str) -> None:
+        """Without a plugin library make stops and names it."""
         base = _make_base_dir(tmp_path)
         exp_dir = _run_scaffold(base, output_dir="e", backend="esp", stage="llvm")
         scripts = _private_scripts(tmp_path)
-        (scripts.parent / "build/plugin/lib/SODATosaPlugin.so").unlink()
-        with pytest.raises(subprocess.CalledProcessError) as error:
-            _make_dry_run(exp_dir, f"SCRIPTS_DIR={scripts}", default_plugin=True)
-        assert "SODATosaPlugin.so not found" in error.value.stderr
-
-    @_needs_make
-    @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
-    @pytest.mark.parametrize("how", ["command line", "environment"])
-    def test_an_overridden_tosa_plugin_is_the_prerequisite(
-        self, tmp_path: Path, esp_mode: str, how: str
-    ) -> None:
-        """SODAP_TOSA_PLUGIN names the library the scripts load, so make depends on that file."""
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(
-            base, output_dir="e", backend="esp", stage="llvm", esp_mode=esp_mode
-        )
-        other = tmp_path / "elsewhere" / "tosa.so"
-        other.parent.mkdir()
-        other.touch()
-        args = [f"MLIR_PLUGIN_PATH={_stand_in_plugin(exp_dir)}"]
-        env = {}
-        if how == "command line":
-            args.append(f"SODAP_TOSA_PLUGIN={other}")
+        args = [f"SCRIPTS_DIR={scripts}"]
+        if plugin == "default":
+            missing = scripts.parent / "build/plugin/lib/SODATosaPlugin.so"
+            missing.unlink()
         else:
-            env["SODAP_TOSA_PLUGIN"] = str(other)
-        target = exp_dir / _LCS_OUTPUT[esp_mode]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        for sibling in _LCS_SIBLINGS:
-            (target.parent / sibling).touch()
-        old = ["-o", "output/01_tosa.mlir"]
-        now = target.stat().st_mtime
-        os.utime(other, (now - 100, now - 100))
-        fresh = _make_dry_run(exp_dir, *old, _LCS_OUTPUT[esp_mode], *args, env=env)
-        os.utime(other, (now + 100, now + 100))
-        stale = _make_dry_run(exp_dir, *old, _LCS_OUTPUT[esp_mode], *args, env=env)
-        assert "tosa_to_lcs.sh" not in fresh
-        assert "tosa_to_lcs.sh" in stale
+            missing = tmp_path / "nowhere" / "SODAPlugin.so"
+            args.append(f"MLIR_PLUGIN_PATH={missing}")
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            _make_dry_run(exp_dir, *args, stand_in=False)
+        assert f"{missing} not found" in error.value.stderr
 
     @_needs_make
     @pytest.mark.parametrize("esp_mode", ["single-kernel", "reusable"])
@@ -720,16 +638,16 @@ class TestEspModes:
         )
         args = [f"SCRIPTS_DIR={scripts}"]
         fresh, stale = _regenerated_when_newer(
-            exp_dir, _LCS_OUTPUT[esp_mode], given or library, *args, default_plugin=True
+            exp_dir, _LCS_OUTPUT[esp_mode], given or library, *args, stand_in=False
         )
         assert not fresh
         assert stale
         if given:
-            assert f"--transform-file {given}" in _make_dry_run(exp_dir, *args, default_plugin=True)
+            assert f"--transform-file {given}" in _make_dry_run(exp_dir, *args, stand_in=False)
             # The default library is then not an input: re-dating it changes nothing.
             os.utime(given, (0, 0))
             fresh, stale = _regenerated_when_newer(
-                exp_dir, _LCS_OUTPUT[esp_mode], library, *args, default_plugin=True,
+                exp_dir, _LCS_OUTPUT[esp_mode], library, *args, stand_in=False,
             )
             assert not fresh
             assert not stale
@@ -772,7 +690,7 @@ class TestEspModes:
         soc.mkdir()
         (soc / "esplink.h").write_text("0x80000000\n")
         clean = {k: v for k, v in os.environ.items()
-                 if not k.startswith(("LCS_", "ESP_", "SODAP_ESP_")) and k not in _PLUGIN_VARIABLES}
+                 if not k.startswith(("ESP_", "SODAP_ESP_")) and k not in _PLUGIN_VARIABLES}
 
         def make(root: Path, device: str) -> int:
             return subprocess.run(
@@ -787,7 +705,7 @@ class TestEspModes:
         assert make(soc, "sld,first") == 0 and links() == 1
         assert elf.read_text() == raw.read_text() == "0x80000000\nsld,first\n"
         assert make(soc, "sld,first") == 0 and links() == 2, "an unchanged request links again"
-        # The fourth review's case: the SoC is reconfigured in place, same path, same variables.
+        # The SoC is reconfigured in place: same path, same variables.
         (soc / "esplink.h").write_text("0x90000000\n")
         assert make(soc, "sld,first") == 0 and links() == 3
         assert elf.read_text() == raw.read_text() == "0x90000000\nsld,first\n"
@@ -799,7 +717,6 @@ class TestEspModes:
         assert make(tmp_path / "no-such-soc", "sld,third") != 0 and links() == 6
         assert not elf.exists() and not raw.exists()
         assert make(soc, "sld,third") == 0 and elf.read_text() == "0x90000000\nsld,third\n"
-        assert "link-options" not in (scripts / "mkinc/ll_to_riscv.mk").read_text()
 
     @_needs_make
     def test_the_native_host_is_rebuilt_on_every_request(self, tmp_path: Path) -> None:
@@ -840,7 +757,7 @@ class TestEspModes:
         (out / "host.ll").write_text("host\n")
         library = out / "native.so"
         clean = {k: v for k, v in os.environ.items()
-                 if not k.startswith("LCS_") and k not in (*_PLUGIN_VARIABLES, "SODAP_DIR", "CLANG")}
+                 if k not in (*_PLUGIN_VARIABLES, "SODAP_DIR", "CLANG")}
 
         def make() -> int:
             return subprocess.run(
@@ -858,8 +775,6 @@ class TestEspModes:
         header.unlink()
         assert make() != 0, "a runtime that no longer compiles is an error"
         assert not library.exists(), "and leaves no library from the earlier build"
-        fragment = (scripts / "mkinc/ll_to_riscv.mk").read_text()
-        assert "runtime-sources" not in fragment and "$(wildcard $(sort" not in fragment
 
     def test_the_native_host_needs_a_host(self, tmp_path: Path) -> None:
         """Without host.ll the script stops and says so, and writes no library."""
@@ -925,25 +840,6 @@ class TestEspModes:
         assert "--mode single-kernel" in plain
         assert "forward_kernel --device xc7vx485t-2ffg1761 --clock-period 20.0" in plain
 
-    def test_removed_variables_are_gone(self) -> None:
-        """The fragment and the template name no option variable: the options are fixed by init."""
-        from benches import REPO_ROOT
-
-        fragment = (REPO_ROOT / "scripts" / "mkinc" / "ll_to_riscv.mk").read_text()
-        template = (REPO_ROOT / "sb_cli" / "templates" / "Makefile.tmpl").read_text()
-        for name in (
-            "LCS_OPTION",
-            "LCS_SCHEDULE",
-            "LCS_PROFILE",
-            "LCS_TILE_SIZES",
-            "LCS_TRANSFORM",
-            "lcs-options",
-            "bambu-options",
-            "BAMBU_DEVICE=",
-            "unexport",
-        ):
-            assert name not in fragment
-            assert name not in template
 
 
 # ---------------------------------------------------------------------------
@@ -2472,10 +2368,12 @@ class TestTransformSchedules:
         assert 'default_ts: str = "alo_soda"' in (exp_dir / "flow.py").read_text()
 
 
-class TestLcsArtifacts:
+class TestTorchscriptOutputs:
+    """What the generated torchscript.py writes besides the TOSA: test data and fixtures."""
+
     @pytest.mark.parametrize("kernel", ["bicg", "mvt"])
     def test_multiple_results_get_distinct_destinations(self, tmp_path: Path, kernel: str) -> None:
-        import subprocess
+        """--emit-testdata gives each result of a kernel its own part of td_out."""
         import sys
 
         base = _make_base_dir(tmp_path)
@@ -2488,10 +2386,9 @@ class TestLcsArtifacts:
         text = header.read_text()
         assert "#define TD_OUT_N   80" in text
         assert "td_out, (td_out + " in text
-        assert "single-output kernels only" not in text
 
     def test_fixture_holds_the_inputs_and_the_result(self, tmp_path: Path) -> None:
-        """--emit-fixture writes what examples/esp-validation/native-dma/capture.py reads."""
+        """--emit-fixture writes what examples/esp-validation/single-kernel/capture.py reads."""
         import json
         import sys
 

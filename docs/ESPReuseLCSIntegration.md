@@ -155,19 +155,11 @@ validation without requiring those logs.
 
 ## Reproduction
 
-The detailed commands remain in the [GEMM guide](../examples/esp-validation/reusable-gemm/README.md)
-and [neural-operator guide](../examples/esp-validation/reusable-nn/README.md).
-Use fresh output directories and the plugin built from this source tree.
-
-```bash
-# Inside the configured compiler environment:
-NN_CONV_SCHEDULE=lcs NN_GEMM_SCHEDULE=lcs \
-  bash scripts/reusable_nn/generate_hardware.sh build/replay/hardware
-python3 scripts/reusable_nn/combine_rtl.py build/replay/hardware
-python3 examples/esp-validation/reusable-nn/export_operators.py build/replay/operators
-# Follow the neural-operator guide to compile/stage the three apps, run their
-# full-system checks, and only then package/implement the matching RTL.
-```
+The measured integration (`f4bc51f`, `e9965ab`) and its scripts are not part of
+this branch: the generator in `scripts/reusable_nn` and the
+`examples/esp-validation/reusable-gemm` and `reusable-nn` guides were replaced
+by `--esp_mode reusable` (see [ESPFlow.md](ESPFlow.md)). Reproduce from the
+evidence snapshot linked above.
 
 The compiler environment used SODA image `agostini01/soda-trixie:v19.03`, LLVM19
 and PandA2026.06. System tests used the preserved Ariane VC707 fixture with

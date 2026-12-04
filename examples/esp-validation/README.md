@@ -19,7 +19,3 @@ The full repository test target remains `check-sodap`; CI need not use this help
 
 See [ESPValidation.md](../../docs/ESPValidation.md) for prerequisites and the
 distinction between compiler/mock checks and board numerical validation.
-
-The separate [generated floating-point GEMM example](generated-gemm/README.md)
-contains the ESP adapter, application and replay scripts used to validate
-supplied host LLVM IR and Bambu RTL, including the raw-f32 runtime API.

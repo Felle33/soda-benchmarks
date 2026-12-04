@@ -55,27 +55,23 @@ def record(directory, hardware_only=False):
     repo = Path(__file__).resolve().parents[2]
     if contract['version'] == 2:
         implementation = [p for folder in ('examples/soda-plugins/include',
-            'examples/soda-plugins/lib', 'scripts/lcs', 'scripts/reusable_nn') for p in (repo/folder).rglob('*')
+            'examples/soda-plugins/lib', 'scripts/lcs') for p in (repo/folder).rglob('*')
             if p.is_file() and p.suffix in ('.h','.cpp','.inc','.td','.py')]
         implementation += [repo/'scripts/tosa_to_lcs.sh',
-            repo/'examples/esp-validation/native-dma/packed_dma64.sv']
+            repo/'examples/esp-validation/single-kernel/packed_dma64.sv']
         contract['source_sha256'] = {str(p.relative_to(repo)): digest(p) for p in sorted(implementation)}
         contract['compiler_base_commit'] = subprocess.check_output(
             ['git','-C',str(repo),'rev-parse','HEAD'],text=True).strip()
         plugin = os.environ.get('MLIR_PLUGIN_PATH')
         if plugin: contract['compiler_plugin_sha256'] = digest(Path(plugin))
-        contract['wrapper_sha256'] = digest(repo/'examples/esp-validation/native-dma/packed_dma64.sv')
+        contract['wrapper_sha256'] = digest(repo/'examples/esp-validation/single-kernel/packed_dma64.sv')
     (directory/'native_dma_contract.json').write_text(json.dumps(contract, indent=2)+'\n')
 
-def select(directory, mode):
+def select(directory):
     repo = Path(__file__).resolve().parents[2]
-    if mode == 'buffered':
-        if (directory/'native_dma_contract.json').exists() and json.loads((directory/'native_dma_contract.json').read_text()).get('version')==2:
-            raise ValueError('Packed ABI requires packed adapter; legacy buffered wrapper is incompatible')
-        return repo/'examples/esp-validation/generated-gemm/sqr_bambu_basic_dma64.sv'
     path = directory/'native_dma_contract.json'
     if not path.exists():
-        raise ValueError('Thin wrapper requires fresh tosa_to_lcs output; use --wrapper buffered for legacy artifacts')
+        raise ValueError('Thin wrapper requires fresh tosa_to_lcs output')
     contract = json.loads(path.read_text())
     packed=contract.get('version')==2 and contract.get('dma_data_width')==64
     if not packed and (contract['version'] != 1 or contract['dma_word_stride'] != 2):
@@ -89,7 +85,7 @@ def select(directory, mode):
     for generated, source in (('accelerator.ll','05_hw_acc.ll'), ('architecture.xml','architecture.xml')):
         if digest(directory/'bambu_syn'/generated) != contract['sha256'][source]:
             raise ValueError(f'Stale Bambu synthesis input: {generated}')
-    wrapper=repo/('examples/esp-validation/native-dma/packed_dma64.sv' if packed else 'examples/esp-validation/native-dma/thin_dma64.sv')
+    wrapper=repo/('examples/esp-validation/single-kernel/packed_dma64.sv' if packed else 'examples/esp-validation/single-kernel/thin_dma64.sv')
     if packed and contract.get('wrapper_sha256') and digest(wrapper)!=contract['wrapper_sha256']:
         raise ValueError('Packed wrapper differs from the emitted contract; regenerate/requalify')
     return wrapper
@@ -98,14 +94,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['record', 'select'])
     parser.add_argument('directory', type=Path)
-    parser.add_argument('--wrapper', choices=['thin', 'buffered'], default='thin')
     parser.add_argument('--hardware-only', action='store_true')
     args = parser.parse_args()
     try:
         if args.action == 'record':
             record(args.directory, args.hardware_only)
         else:
-            print(select(args.directory, args.wrapper))
+            print(select(args.directory))
     except (OSError, KeyError, ValueError) as error:
         parser.exit(1, f'{error}\n')
 

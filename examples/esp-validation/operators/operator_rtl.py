@@ -18,8 +18,8 @@ def main():
     a=p.parse_args();out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     repo=Path(__file__).resolve().parents[3];hw=a.hardware.resolve()/'bambu_syn'
     for f in [*a.capture.glob('*.hex'),a.capture/'parameters.svh',*hw.glob('*.mem')]:shutil.copy2(f,out/f.name)
-    tb=repo/'examples/esp-validation/reusable-gemm/dma64_tb.sv'
-    sources=[hw/'forward_kernel.v',hw/'panda_libtech.v',repo/'examples/esp-validation/native-dma/packed_dma64.sv',tb]
+    tb=repo/'examples/esp-validation/operators/dma64_tb.sv'
+    sources=[hw/'forward_kernel.v',hw/'panda_libtech.v',repo/'examples/esp-validation/single-kernel/packed_dma64.sv',tb]
     state=dict(status='RUNNING',simulator='Verilator',runs=[],
                source_sha256={str(f):hashlib.sha256(f.read_bytes()).hexdigest() for f in sources})
     try:

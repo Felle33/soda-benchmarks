@@ -39,7 +39,7 @@ def main():
     for f in [*a.capture.glob('*.hex'),a.capture/'parameters.svh',*hw.glob('*.mem')]:shutil.copy2(f,out/f.name)
     core=[hw/'forward_kernel.v',hw/'panda_libtech.v']
     paths=arithmetic_paths('\n'.join(f.read_text() for f in core));assert paths
-    source=repo/'examples/esp-validation/reusable-gemm/dma64_tb.sv'
+    source=repo/'examples/esp-validation/operators/dma64_tb.sv'
     tb=source.read_text().replace('parameter TIMEOUT_CYCLES=2000000','parameter TIMEOUT_CYCLES=100000000')
     tb=tb.replace('reg clk=0;', '''integer stall_mode=0;
   initial begin if(!$value$plusargs("gemm_stall=%d",stall_mode)) stall_mode=0; end
@@ -69,7 +69,7 @@ def main():
     tb=tb.replace('      if(errors) $fatal', '''      $display("CONV_METRICS invocation=%0d cycles=%0d dma_only=%0d fp_only=%0d both=%0d neither=%0d",invocation,cycles-first_cycle,dma_only,fp_only,both_active,neither_active);
       if(errors) $fatal''')
     (out/'tb.sv').write_text(tb)
-    adapter=repo/'examples/esp-validation/native-dma/packed_dma64.sv'
+    adapter=repo/'examples/esp-validation/single-kernel/packed_dma64.sv'
     sources=[*core,adapter,out/'tb.sv'];sha=lambda f:hashlib.sha256(f.read_bytes()).hexdigest()
     result=dict(status='RUNNING',simulator=a.simulator,runs=[],sources={str(f):sha(f) for f in sources},
                 arithmetic_instances=paths,cases=json.loads((a.capture/'cases.json').read_text()),

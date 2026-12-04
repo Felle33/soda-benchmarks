@@ -16,15 +16,14 @@ class NativeDMAContractTest(unittest.TestCase):
             (root/'bambu_syn/accelerator.ll').write_text('qualified input\n')
             (root/'bambu_syn/architecture.xml').write_text('qualified input\n')
             record(root)
-            self.assertTrue(select(root, 'thin').is_file())
+            self.assertTrue(select(root).is_file())
             (root/'bambu_syn/accelerator.ll').write_text('stale input\n')
             with self.assertRaisesRegex(ValueError, 'Stale Bambu'):
-                select(root, 'thin')
+                select(root)
             (root/'layout.txt').write_text('dma_word_stride=1\n')
             record(root)
             with self.assertRaisesRegex(ValueError, 'stride=2'):
-                select(root, 'thin')
-            self.assertTrue(select(root, 'buffered').is_file())
+                select(root)
 
 if __name__ == '__main__':
     unittest.main()
