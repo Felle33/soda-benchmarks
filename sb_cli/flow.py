@@ -388,8 +388,8 @@ def ip_integration_block(recipe: Recipe | None) -> str:
     experiment's ``IPs/`` directory. Paths use ``$(IPDIR)`` so the block is
     relocatable with the experiment folder.
 
-    A recipe that carries no ``IPs/`` at all -- ``esp`` is one; it only swaps a
-    pass into the schedule -- gets an empty string too. Emitting
+    A recipe that carries no ``IPs/`` at all, only a schedule, gets an empty
+    string too. Emitting
     ``BAMBU_IP_INTEGRATION=true`` with every ``IP_*`` empty would make
     ``ll_to_verilog.sh`` abort on the first unset variable.
     """

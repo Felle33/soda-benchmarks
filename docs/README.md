@@ -12,12 +12,10 @@ Start with [ESPFlow.md](ESPFlow.md).
 
 - [ESPFlow.md](ESPFlow.md): PyTorch to ESP accelerators and host code, in the single-kernel and reusable modes:
   `sb-cli` options, tile selection, HLS, RTL tests, the binary stage and known limitations.
-- [ESPBackend.md](ESPBackend.md): the `cpu` and `esp` backends of `sb-cli`, the generated-LCS integration limits and
-  the earlier fixed-point FFN offload.
+- [ESPBackend.md](ESPBackend.md): the `cpu` and `esp` backends of `sb-cli`: artifacts, profiling regions, stage
+  targets, test data and toolchain.
 - [ESPReusableOperators.md](ESPReusableOperators.md): the design of the reusable invocation, where one accelerator
   runs with different shapes and operand addresses.
-- [ESPValidation.md](ESPValidation.md): environment setup and hardware-free checks of the ESP runtime and profiling;
-  uses the patches in [patches/](patches/).
 
 ### Results
 

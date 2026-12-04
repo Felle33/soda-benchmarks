@@ -16,7 +16,7 @@
  * crossing the boundary.
  *
  *     esp_prof_begin(ESP_PROF_PACK);
- *     ... the marshalling loops the pass generated ...
+ *     ... the copies into shared memory ...
  *     esp_prof_end(ESP_PROF_PACK);
  *
  * Regions accumulate across invocations, so a kernel that offloads three times

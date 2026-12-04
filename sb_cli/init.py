@@ -41,8 +41,7 @@ _GENERATED_FILES = [
 _SC_BUILDER = "siliconcompiler"
 _SC_FLOW_FILE = "sc_flow.py"
 
-# The generated-accelerator ESP path uses scripts/lcs/transform.mlir. The esp
-# and esp-ir recipes remain available for the explicit legacy FFN targets.
+# The generated-accelerator ESP path uses scripts/lcs/transform.mlir.
 _ESP_BACKEND = "esp"
 
 # The only flow whose mkinc rule feeds transform.mlir to the transform

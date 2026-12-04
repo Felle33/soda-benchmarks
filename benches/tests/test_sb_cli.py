@@ -319,59 +319,18 @@ class TestCpuAndEspBackends:
         got = resolve_target(flow, backend, stage, device="nangate45", esp_mode=mode)
         assert got == expected.format(flow=flow)
 
-    def test_explicit_instrumentation_overrides_the_esp_default(
-        self, tmp_path: Path
-    ) -> None:
-        """An --instrumentation the user asked for wins over the backend default."""
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(
-            base,
-            output_dir="esp_hw",
-            backend="esp",
-            flow="transformed",
-            stage="object",
-            instrumentation="hw-counters",
-        )
-
-        schedule = (exp_dir / "transform.mlir").read_text()
-        assert "sodap-linalg-batch-matmul-to-esp" not in schedule
-        assert (exp_dir / "IPs").is_dir()
-
-    def test_cpu_backend_keeps_the_noop_schedule(self, tmp_path: Path) -> None:
-        """Only --backend esp implies the ESP schedule; cpu is asked explicitly."""
-        base = _make_base_dir(tmp_path)
-        exp_dir = _run_scaffold(
-            base,
-            output_dir="cpu_exp",
-            backend="cpu",
-            flow="transformed",
-            stage="simulation",
-        )
-
-        assert (
-            "sodap-linalg-batch-matmul-to-esp"
-            not in (exp_dir / "transform.mlir").read_text()
-        )
-
-    def test_esp_recipe_is_discoverable(self) -> None:
-        """The recipe is a directory, so it needs no registration -- check that."""
-        from sb_cli.recipes import available_recipes, resolve_recipe
-
-        assert "esp" in available_recipes()
-        recipe = resolve_recipe("esp")
-        assert recipe is not None
-        assert not recipe.ip_dir.is_dir()
-
-    def test_esp_recipe_emits_no_bambu_ip_block(self) -> None:
+    def test_schedule_only_recipe_emits_no_bambu_ip_block(self, tmp_path: Path) -> None:
         """A schedule-only recipe must not turn on Bambu IP integration.
 
         ll_to_verilog.sh aborts on the first unset IP_* variable, so emitting the
         block with every entry empty would break an unrelated Bambu build.
         """
         from sb_cli.flow import ip_integration_block
-        from sb_cli.recipes import resolve_recipe
+        from sb_cli.recipes import Recipe, resolve_recipe
 
-        assert ip_integration_block(resolve_recipe("esp")) == ""
+        schedule_only = Recipe("schedule-only", tmp_path / "transform.mlir",
+                               tmp_path / "IPs", [], [], None, None)
+        assert ip_integration_block(schedule_only) == ""
         assert ip_integration_block(resolve_recipe("hw-counters")) != ""
 
     def test_makefile_includes_the_backend_rules(self, tmp_path: Path) -> None:

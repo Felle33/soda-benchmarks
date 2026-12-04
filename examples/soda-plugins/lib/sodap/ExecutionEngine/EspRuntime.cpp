@@ -38,30 +38,24 @@ extern "C" {
 }
 
 // ESP applications declare their own token type; esp_accelerator.h does not
-// provide one. Q16.16 in a 32-bit word.
+// provide one. The shared buffer is addressed in 32-bit words.
 typedef int32_t token_t;
 
 namespace {
 
 // --- Accelerator identity ---------------------------------------------------
-// The one thing the runtime has to know: which device to probe for. Everything
-// else about the accelerator arrives through esp_accel_write_reg.
-// Override at build time when linking a host for a different generated IP.
-// The defaults preserve the existing FFN examples; this is not runtime discovery
-// of an arbitrary accelerator or an accelerator metadata format.
+// The one thing the runtime has to know: which device to probe for, from the
+// generated socket's XML. The offload application must set both (its Makefile
+// checks ESP_REQUIRE_DEVICE); the defaults only let the CPU baseline, which never
+// probes, compile this file.
 #ifndef SODAP_ESP_DEVICE_ID
-#define SODAP_ESP_DEVICE_ID 0x074
+#define SODAP_ESP_DEVICE_ID 0
 #endif
 #ifndef SODAP_ESP_DEVICE_NAME
-#define SODAP_ESP_DEVICE_NAME "sld,ffn_sysc_catapult"
+#define SODAP_ESP_DEVICE_NAME ""
 #endif
 constexpr unsigned kDevId = SODAP_ESP_DEVICE_ID;
 constexpr const char *kDevName = SODAP_ESP_DEVICE_NAME;
-
-// --- Fixed point ------------------------------------------------------------
-// Q16.16, matching the accelerator's datapath.
-constexpr int kFxFracBits = 16;
-constexpr float kFxScale = static_cast<float>(1 << kFxFracBits);
 
 // --- Scatter-gather DMA chunking -------------------------------------------
 constexpr int kChunkShift = 20;
@@ -103,34 +97,6 @@ bool cachesPresent() {
   int nllc = probe(&cdev, VENDOR_CACHE, DEVID_LLC_CACHE, DEVNAME_LLC_CACHE);
   int nl2 = probe(&cdev, VENDOR_CACHE, DEVID_L2_CACHE, DEVNAME_L2_CACHE);
   return nllc > 0 || nl2 > 0;
-}
-
-/// A memref seen as rows x cols, with the batch dimension folded into rows.
-/// The kernels this runtime serves have static contiguous shapes, so this is
-/// exact; `cols` is the innermost dimension and `rows` everything else.
-struct RowMajor {
-  const sodap::MemRefViewF32 view;
-  int64_t rows;
-  int64_t cols;
-  explicit RowMajor(int64_t rank, void *ptr)
-      : view(sodap::decodeMemRefF32(rank, ptr)) {
-    cols = (rank > 0) ? view.sizes[rank - 1] : 1;
-    rows = (cols > 0) ? view.numElements / cols : 0;
-  }
-};
-
-/// Reject a transfer that would run off the end of the shared buffer.
-bool fitsInBuffer(const char *what, int64_t offset, int64_t rows, int64_t ld,
-                  int64_t cols) {
-  int64_t capacity = g_state.memSize / sizeof(token_t);
-  int64_t last = (rows > 0) ? offset + (rows - 1) * ld + cols : offset;
-  if (offset >= 0 && ld >= cols && last <= capacity)
-    return true;
-  std::printf("esp: %s of %lldx%lld (ld %lld) at offset %lld overruns the "
-              "%lld-element shared buffer\n",
-              what, (long long)rows, (long long)cols, (long long)ld,
-              (long long)offset, (long long)capacity);
-  return false;
 }
 
 } // namespace
@@ -210,9 +176,8 @@ extern "C" int64_t esp_alloc_shared(int64_t total_bytes) {
   }
   g_state.memSize = memSize;
 
-  // Zeroed, and not merely allocated: the pass leaves regions it never writes
-  // (the bias of a bias-less matmul, padding columns) and expects them to read
-  // as zero. Only the bytes the pass asked for -- the TLB rounding above is a
+  // Zeroed, and not merely allocated: the host never writes the padding of
+  // packed rows, and the accelerator must read it as zero. Only the bytes the pass asked for -- the TLB rounding above is a
   // DMA constraint, not something the accelerator will read.
   for (unsigned i = 0; i < static_cast<unsigned>(total_bytes) / sizeof(token_t);
        ++i)
@@ -297,42 +262,6 @@ extern "C" void esp_copy_from_shared_f32_strided(int64_t handle, int64_t offset,
                                                  int64_t rank, void *ptr,
                                                  int64_t sharedStride) {
   copySharedF32(rank, ptr, handle, offset, false, sharedStride);
-}
-
-extern "C" void esp_float2fixed_f32(int64_t rank, void *ptr, int64_t mem_handle,
-                                    int64_t offset, int64_t ld) {
-  if (!g_state.buf)
-    return;
-  RowMajor src(rank, ptr);
-  if (!fitsInBuffer("float2fixed", offset, src.rows, ld, src.cols))
-    return;
-  for (int64_t r = 0; r < src.rows; ++r) {
-    const float *row = src.view.data + r * src.cols;
-    token_t *dst = g_state.buf + offset + r * ld;
-    for (int64_t c = 0; c < src.cols; ++c)
-      dst[c] = static_cast<token_t>(row[c] * kFxScale);
-  }
-}
-
-extern "C" void esp_fixed2float_f32(int64_t mem_handle, int64_t offset,
-                                    int64_t ld, int64_t rank, void *ptr) {
-  if (!g_state.buf)
-    return;
-  RowMajor dst(rank, ptr);
-  if (!fitsInBuffer("fixed2float", offset, dst.rows, ld, dst.cols))
-    return;
-  for (int64_t r = 0; r < dst.rows; ++r) {
-    const token_t *row = g_state.buf + offset + r * ld;
-    float *out = dst.view.data + r * dst.cols;
-    for (int64_t c = 0; c < dst.cols; ++c)
-      out[c] = static_cast<float>(row[c]) / kFxScale;
-  }
-}
-
-extern "C" void esp_accel_write_reg(uint32_t offset, uint32_t value) {
-  if (!g_state.dev)
-    return;
-  iowrite32(g_state.dev, offset, value);
 }
 
 extern "C" void esp_accel_start() {

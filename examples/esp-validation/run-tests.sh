@@ -8,7 +8,7 @@ if [[ -z "$lit" ]]; then
   lit=$(command -v llvm-lit || command -v lit || true)
 fi
 if [[ -z "$lit" ]] || ! command -v "$lit" >/dev/null 2>&1; then
-  printf 'Set LLVM_LIT to an installed llvm-lit/lit executable. See docs/ESPValidation.md.\n' >&2
+  printf 'Set LLVM_LIT to an installed llvm-lit/lit executable. See docs/ESPFlow.md.\n' >&2
   exit 2
 fi
 if [[ ! -f "$build/test/lit.site.cfg.py" ]]; then

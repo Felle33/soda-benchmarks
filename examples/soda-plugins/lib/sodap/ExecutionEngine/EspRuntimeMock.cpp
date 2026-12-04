@@ -8,7 +8,7 @@
 //
 // Mock implementation of the ESP accelerator runtime. Functions log their
 // invocation; allocations and raw-f32 copies use real memory. Accelerator
-// execution and fixed-point conversion remain logging-only stubs.
+// execution is a logging-only stub.
 //
 //===----------------------------------------------------------------------===//
 
@@ -31,23 +31,9 @@ void copySharedF32(int64_t rank, void *ptr, int64_t handle, int64_t offset,
     std::cout << "esp: invalid f32 shared-memory copy" << std::endl;
 }
 
-/// Print `rank` and the shape of an unranked memref argument.
-///
-/// The mock ignored the descriptor for a long time, which meant nothing had
-/// ever checked that the `(i64 rank, void *)` pair MLIR passes matches what the
-/// runtime reads. Decoding it here makes a plain cpu-backend run prove the ABI
-/// before any hardware is involved.
-void printMemRef(const char *label, int64_t rank, void *ptr) {
-  sodap::MemRefViewF32 view = sodap::decodeMemRefF32(rank, ptr);
-  std::cout << "\t" << label << ": rank=" << rank << ", shape=";
-  for (int64_t i = 0; i < rank; ++i)
-    std::cout << (i ? "x" : "") << view.sizes[i];
-  std::cout << ", elements=" << view.numElements << std::endl;
-}
 } // namespace
 
-// Real, zeroed memory: with marshal=ir the generated loops write through the
-// handle, so it has to point somewhere.
+// Real, zeroed memory: the copies read and write through the handle.
 extern "C" int64_t esp_alloc_shared(int64_t total_bytes) {
   std::cout << "Called: " << __func__ << std::endl;
   std::cout << "\t"
@@ -86,29 +72,6 @@ extern "C" void esp_copy_from_shared_f32_strided(int64_t handle, int64_t offset,
                                                  int64_t rank, void *ptr,
                                                  int64_t sharedStride) {
   copySharedF32(rank, ptr, handle, offset, false, sharedStride);
-}
-
-extern "C" void esp_float2fixed_f32(int64_t rank, void *ptr, int64_t mem_handle,
-                                    int64_t offset, int64_t ld) {
-  std::cout << "Called: " << __func__ << std::endl;
-  printMemRef("src", rank, ptr);
-  std::cout << "\t"
-            << "offset=" << offset << ", ld=" << ld << std::endl;
-}
-
-extern "C" void esp_fixed2float_f32(int64_t mem_handle, int64_t offset,
-                                    int64_t ld, int64_t rank, void *ptr) {
-  std::cout << "Called: " << __func__ << std::endl;
-  printMemRef("dst", rank, ptr);
-  std::cout << "\t"
-            << "offset=" << offset << ", ld=" << ld << std::endl;
-}
-
-extern "C" void esp_accel_write_reg(uint32_t offset, uint32_t value) {
-  std::cout << "Called: " << __func__ << std::endl;
-  std::cout << "\t"
-            << "offset=0x" << std::hex << offset << std::dec
-            << ", value=" << value << std::endl;
 }
 
 extern "C" void esp_accel_start() {

@@ -88,7 +88,7 @@ inline MemRefViewF32 decodeMemRefF32(int64_t rank, void *descriptor) {
 /// Copy f32 object representations between a strided memref and a dense shared
 /// region. Offsets and capacity are in 32-bit elements. Rank zero is one scalar;
 /// a zero extent copies nothing. The caller owns descriptor/storage validity.
-/// Unlike float/fixed conversion, this preserves NaNs, infinities and -0 bits.
+/// NaNs, infinities and -0 keep their bits.
 inline bool copyMemRefF32(int64_t rank, void *descriptor, void *shared,
                           int64_t capacity, int64_t offset, bool toShared,
                           int64_t sharedStride = 1, int64_t rowWords = 0, int64_t sharedColumns = 0) {
@@ -216,8 +216,7 @@ inline bool copyMemRefF32Packed(int64_t rank,void *descriptor,void *shared,
 } // namespace sodap
 
 /// Allocate a contiguous shared memory buffer accessible by both the
-/// processor and the ESP accelerator. The buffer is zeroed: the pass relies on
-/// that for regions it never writes, such as the bias of a bias-less matmul.
+/// processor and the ESP accelerator. The buffer is zeroed.
 /// \param total_bytes  Size of the buffer in bytes.
 /// \return Opaque handle to the shared memory allocation.
 extern "C" MLIR_ESPRUNNERUTILS_EXPORT int64_t
@@ -254,44 +253,6 @@ extern "C" MLIR_ESPRUNNERUTILS_EXPORT void
 esp_copy_from_shared_f32_strided(int64_t mem_handle, int64_t offset,
                                  int64_t rank, void *ptr,
                                  int64_t shared_stride);
-
-/// Convert float data from a memref to fixed-point and copy it into the
-/// shared memory buffer at the given element offset, one row at a time.
-///
-/// The memref is treated as rows x cols with the batch dimension folded in
-/// (rows = product of all but the last dimension). Row r of the source lands
-/// at offset + r*ld in shared memory, so a K x N operand can be laid into a
-/// K x Npad region: ld carries the padded stride and the runtime needs no
-/// notion of why it is padded.
-/// \param rank        Rank of the source float memref.
-/// \param ptr         Descriptor of the source memref<*xf32>.
-/// \param mem_handle  Opaque handle of the shared memory buffer.
-/// \param offset      Element offset into shared memory.
-/// \param ld          Leading dimension: elements between consecutive rows.
-extern "C" MLIR_ESPRUNNERUTILS_EXPORT void
-esp_float2fixed_f32(int64_t rank, void *ptr, int64_t mem_handle,
-                    int64_t offset, int64_t ld);
-
-/// Convert fixed-point data from shared memory back to float and store into
-/// the destination memref, one row at a time. The inverse of
-/// esp_float2fixed_f32: row r is read from offset + r*ld, and only the
-/// destination's own width is read, so padding is dropped.
-/// \param mem_handle  Opaque handle of the shared memory buffer.
-/// \param offset      Element offset into shared memory.
-/// \param ld          Leading dimension: elements between consecutive rows.
-/// \param rank        Rank of the destination float memref.
-/// \param ptr         Descriptor of the destination memref<*xf32>.
-extern "C" MLIR_ESPRUNNERUTILS_EXPORT void
-esp_fixed2float_f32(int64_t mem_handle, int64_t offset, int64_t ld,
-                    int64_t rank, void *ptr);
-
-/// Write one accelerator register. The pass emits one call per register with
-/// the offset and the value it computed; the runtime has no register map and
-/// no idea what any offset means. That is what makes it accelerator-agnostic.
-/// \param offset  Byte offset of the register from the device base.
-/// \param value   Value to write.
-extern "C" MLIR_ESPRUNNERUTILS_EXPORT void
-esp_accel_write_reg(uint32_t offset, uint32_t value);
 
 /// Flush caches and start the ESP accelerator.
 extern "C" MLIR_ESPRUNNERUTILS_EXPORT void esp_accel_start();

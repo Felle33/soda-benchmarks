@@ -38,12 +38,10 @@ instrumentation pass. The pass each recipe applies:
 | `change-location` | `soda-instr-change-location` |
 | `change-location-exposed-ports` | `soda-instr-change-location` |
 | `hw-counters` | `soda-instr-hw-counters-at-loop-bounds` |
-| `esp` | `sodap-linalg-batch-matmul-to-esp` |
 | `vector-dot` | `sodap-swap-op-to-hw` |
 
-`esp` and `vector-dot` rewrite `builtin.module` rather than annotating loops, so
-they have no merged schedule variants. See
-[`../schedules/README.md`](../schedules/README.md).
+`vector-dot` rewrites `builtin.module` rather than annotating loops, so it has
+no merged schedule variants. See [`../schedules/README.md`](../schedules/README.md).
 
 ### How to extend?
 
