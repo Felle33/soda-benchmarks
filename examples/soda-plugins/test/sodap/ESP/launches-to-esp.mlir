@@ -1,6 +1,6 @@
 // RUN: mlir-opt %s --load-dialect-plugin=%sodap_libs/SODAPlugin%shlibext --load-pass-plugin=%sodap_libs/SODAPlugin%shlibext --pass-pipeline="builtin.module(sodap-launches-to-esp)" -split-input-file -verify-diagnostics | FileCheck %s
 
-// One tile: sodap-kernel-to-esp-accelerator's calls, on the host's arguments.
+// One tile: one run of its accelerator, on the host's arguments.
 // The result's buffer, only copied into the out-param, is the out-param: the
 // accelerator's output is copied out straight into it. Offsets: %a 0, %out 4.
 

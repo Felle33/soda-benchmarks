@@ -47,7 +47,7 @@ Value buildGemmBody(OpBuilder &b, Location loc, Value a, Value rhs, Value c,
   Value zero = b.create<tosa::ConstOp>(
       loc, scalar, DenseElementsAttr::get(scalar, b.getF32FloatAttr(0)));
   // An ordered equality: a NaN beta reads C, as in the measured engine
-  // (GenerateReusableGemm.cpp, `hasC = beta UNE 0`).
+  // (`hasC = beta UNE 0`).
   Value guard = hasC ? b.create<tensor::FromElementsOp>(loc, scalar, hasC) : betaT;
   Value noC = b.create<tosa::EqualOp>(loc, flag, guard, zero);
   return b.create<tosa::SelectOp>(loc, matrix, noC, scaled, sum);

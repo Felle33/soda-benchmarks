@@ -60,7 +60,6 @@ static constexpr uint32_t kProfKernel = 7;
 using namespace mlir;
 
 namespace mlir::sodap {
-#define GEN_PASS_DEF_KERNELTOESPACCELERATOR
 #define GEN_PASS_DEF_LAUNCHESTOESP
 #define GEN_PASS_DEF_PROFILEKERNEL
 #define GEN_PASS_DEF_LINALGBATCHMATMULTOESP
@@ -451,23 +450,6 @@ static LogicalResult replaceBatchMatmul(linalg::BatchMatmulOp op,
   return success();
 }
 
-/// Does anything in the function write through `value` or a view of it?
-static bool isWritten(Value value) {
-  for (OpOperand &use : value.getUses()) {
-    Operation *user = use.getOwner();
-    if (auto view = dyn_cast<ViewLikeOpInterface>(user)) {
-      if (isWritten(view->getResult(0)))
-        return true;
-      continue;
-    }
-    // An op that does not say what it does might write.
-    auto effects = dyn_cast<MemoryEffectOpInterface>(user);
-    if (!effects || effects.getEffectOnValue<MemoryEffects::Write>(value))
-      return true;
-  }
-  return false;
-}
-
 class ProfileKernel : public impl::ProfileKernelBase<ProfileKernel> {
 public:
   using impl::ProfileKernelBase<ProfileKernel>::ProfileKernelBase;
@@ -610,70 +592,6 @@ static FailureOr<int64_t> sharedWords(Value value, Location loc,
   }
   return type.getNumElements() * dmaWordStride;
 }
-
-class KernelToESPAccelerator
-    : public impl::KernelToESPAcceleratorBase<KernelToESPAccelerator> {
-public:
-  using impl::KernelToESPAcceleratorBase<
-      KernelToESPAccelerator>::KernelToESPAcceleratorBase;
-
-  void runOnOperation() final {
-    ModuleOp module = getOperation();
-    if (dmaWordStride != 1 && dmaWordStride != 2) {
-      module.emitError("dma-word-stride must be 1 or 2");
-      return signalPassFailure();
-    }
-    auto function = module.lookupSymbol<func::FuncOp>(kernel);
-    if (!function || function.isExternal()) {
-      module.emitError("no function with a body named '") << kernel << "'";
-      return signalPassFailure();
-    }
-    if (function.getNumResults() != 0) {
-      function.emitError("expected results as arguments; run "
-                         "buffer-results-to-out-params first");
-      return signalPassFailure();
-    }
-    SmallVector<int64_t> offsets;
-    int64_t words = 0;
-    for (BlockArgument arg : function.getArguments()) {
-      FailureOr<int64_t> size =
-          sharedWords(arg, function.getLoc(), dmaWordStride, dmaDataWidth);
-      if (failed(size))
-        return signalPassFailure();
-      offsets.push_back(words);
-      words += *size;
-    }
-    SmallVector<bool> written;
-    for (BlockArgument arg : function.getArguments())
-      written.push_back(isWritten(arg));
-
-    // The old body goes, and the entry block keeps its arguments. soda-opt's
-    // outliner leaves a branch to a second block.
-    Region &body = function.getBody();
-    Block &entry = body.front();
-    body.dropAllReferences();
-    while (&body.back() != &entry)
-      body.back().erase();
-    while (!entry.empty())
-      entry.back().erase();
-    OpBuilder builder = OpBuilder::atBlockEnd(&entry);
-    EspCalls esp{builder, function.getLoc(), dmaWordStride, profile, dmaDataWidth};
-    esp.declare(module);
-    Value handle = esp.alloc(words);
-    esp.mark(kEspProfBegin, kProfPack);
-    for (BlockArgument arg : function.getArguments())
-      esp.copyIn(arg, handle, offsets[arg.getArgNumber()]);
-    esp.mark(kEspProfEnd, kProfPack);
-    esp.run();
-    esp.mark(kEspProfBegin, kProfUnpack);
-    for (BlockArgument arg : function.getArguments())
-      if (written[arg.getArgNumber()])
-        esp.copyOut(handle, offsets[arg.getArgNumber()], arg);
-    esp.mark(kEspProfEnd, kProfUnpack);
-    esp.free(handle);
-    builder.create<func::ReturnOp>(function.getLoc());
-  }
-};
 
 /// A result of a launch that the host only copies into an out-param of its
 /// function (`buffer-results-to-out-params`): the launch writes the out-param

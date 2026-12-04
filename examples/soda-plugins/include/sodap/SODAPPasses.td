@@ -316,96 +316,12 @@ def ProfileKernel : Pass<"sodap-profile-kernel", "::mlir::ModuleOp"> {
   let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::func::FuncDialect"];
 }
 
-def GenerateReusableGemm : Pass<"sodap-generate-reusable-gemm", "::mlir::ModuleOp"> {
-  let summary = "Generate a tiled float32 GEMM with runtime dimensions and DMA addresses";
-  let options = [
-    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0", "Packed transport width, 0 selects legacy">,
-    Option<"topName", "top-name", "std::string", "\"forward_kernel\"", "Hardware entry point">,
-    Option<"tileM", "tile-m", "int64_t", "4", "Local output row tile extent">,
-    Option<"tileN", "tile-n", "int64_t", "4", "Local output column tile extent">,
-    Option<"tileK", "tile-k", "int64_t", "4", "Local reduction tile extent">,
-    Option<"structuredCompute", "structured-compute", "bool", "false", "Keep static local matmul for shared compute-budget transformations; mask runtime tails">,
-    Option<"schedule", "schedule", "std::string", "\"sequential\"", "sequential or lcs; independent of the runtime ABI">
-  ];
-  let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::func::FuncDialect",
-      "::mlir::linalg::LinalgDialect", "::mlir::memref::MemRefDialect", "::mlir::scf::SCFDialect",
-      "::mlir::sodap::dataflow::DataflowDialect"];
-}
-
-def GenerateReusableOperator : Pass<"sodap-generate-reusable-operator", "::mlir::ModuleOp"> {
-  let summary = "Generate a reusable convolution or elementwise addition engine";
-  let options = [
-    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0", "Packed transport width, 0 selects legacy">,
-    Option<"kind", "kind", "std::string", "\"conv\"", "conv or add">,
-    Option<"pixels", "tile-pixels", "int64_t", "4", "Local output spatial tile">,
-    Option<"lanes", "output-lanes", "int64_t", "8", "Parallel convolution output channels">,
-    Option<"channels", "tile-channels", "int64_t", "16", "Local input channel tile">,
-    Option<"blockElements", "block-elements", "int64_t", "128", "Addition block size">,
-    Option<"schedule", "schedule", "std::string", "\"sequential\"", "sequential or lcs (convolution)">
-  ];
-  let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::func::FuncDialect",
-      "::mlir::memref::MemRefDialect", "::mlir::scf::SCFDialect",
-      "::mlir::sodap::dataflow::DataflowDialect"];
-}
-
-def ReusableGemmToESP : Pass<"sodap-reusable-gemm-to-esp", "::mlir::ModuleOp"> {
-  let summary = "Bind a straight-line GEMM graph to one reusable ESP device";
-  let options = [
-    Option<"report", "report", "std::string", "\"\"", "Optional JSON invocation and buffer manifest">,
-    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0", "Packed transport width, 0 selects legacy">,
-    Option<"kernel", "kernel", "std::string", "\"forward_kernel\"", "Host function">,
-    Option<"instance", "instance", "int64_t", "0", "Physical instance index">
-  ];
-  let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::func::FuncDialect",
-      "::mlir::memref::MemRefDialect"];
-}
-
-def KernelToESPAccelerator : Pass<"sodap-kernel-to-esp-accelerator", "::mlir::ModuleOp"> {
-  let summary = "Replace a kernel's body with one run of its ESP accelerator";
-  let description = [{
-    For the CPU side of a kernel whose whole body is the accelerator, as Bambu
-    builds it from the same function. The body becomes:
-
-    1. `esp_alloc_shared` -- allocate the shared buffer
-    2. `esp_copy_to_shared_f32` -- preserve every argument's initial contents
-    3. `esp_accel_start`, `esp_accel_wait`
-    4. `esp_copy_from_shared_f32` -- once per argument the body writes
-    5. `esp_free_shared`
-
-    The arguments lie one after the other in argument order, in words, which is
-    the layout `sodap-dataflow-copy-to-dma` compiles into the accelerator. Run
-    both on the same function, so the argument order is the same. The data is
-    copied as its bits: the accelerator reads `f32` from the DMA channel as is.
-
-    Arguments must be f32 memrefs with static shapes and the identity layout.
-    Copy-in is conservative: a written argument may be read before writing or
-    only partially overwritten. Removing these copies requires a full-overwrite
-    proof. With profile=true, measure allocation, packing, execution and unpacking.
-  }];
-  let options = [
-    Option<"kernel", "kernel", "std::string", /*default=*/"\"forward_kernel\"",
-           "Function to replace">,
-    Option<"profile", "profile", "bool", /*default=*/"false",
-           "Measure allocation, packing, execution and unpacking">,
-    Option<"dmaDataWidth", "dma-data-width", "unsigned", "0",
-           "Packed transport width: 64/128/256/512; 0 selects the legacy ABI">,
-    Option<"dmaWordStride", "dma-word-stride", "unsigned", /*default=*/"1",
-           "32-bit words per shared-memory element (1 dense, 2 padded for DMA64)">
-  ];
-  let dependentDialects = [
-    "::mlir::arith::ArithDialect",
-    "::mlir::func::FuncDialect",
-    "::mlir::memref::MemRefDialect"
-  ];
-}
-
 def LaunchesToESP : Pass<"sodap-launches-to-esp", "::mlir::ModuleOp"> {
   let summary = "Run each dataflow.launch on its ESP accelerator tile";
   let description = [{
     The host side of the single-module flow, after the host's bufferization
     and `sodap-tiles-to-llvm`. Each `dataflow.launch` becomes one run of its
-    tile's accelerator, as `sodap-kernel-to-esp-accelerator` emits it for a
-    kernel: `esp_alloc_shared`, `esp_copy_to_shared_f32` of every operand,
+    tile's accelerator: `esp_alloc_shared`, `esp_copy_to_shared_f32` of every operand,
     `esp_accel_start`, `esp_accel_wait`, `esp_copy_from_shared_f32` of each
     `outs` operand, `esp_free_shared`. The operands lie one after the other in
     order, in words, the layout `sodap-dataflow-copy-to-dma` compiles into the

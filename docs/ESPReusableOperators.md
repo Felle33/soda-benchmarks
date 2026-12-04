@@ -190,8 +190,8 @@ two, or ten devices is a subsequent optimization.
 | Component | Implementation |
 | --- | --- |
 | Frontend pipeline | Bufferize and preserve individual matmuls; generate host and hardware separately. [`docs/ESPFlow.md`](ESPFlow.md) describes the reusable mode that runs these passes |
-| [Host isolation](../examples/soda-plugins/lib/sodap/Conversion/LinalgToESPRuntime/ReusableGemmToESP.cpp) | Emit an explicit instance handle, shared arena lifetime, and one attributed call per matmul; no tile options |
-| [Hardware generation](../examples/soda-plugins/lib/sodap/Conversion/LinalgToESPRuntime/GenerateReusableGemm.cpp) | Generate runtime loop bounds and DMA addresses, fixed local tiles, and bounds handling for tails |
+| [Host isolation](../examples/soda-plugins/lib/sodap/Tosa/GraphHost.cpp) (`sodap-tosa-graph-host`) | Emit an explicit instance handle, shared arena lifetime, and one attributed call per matmul; no tile options |
+| [Hardware generation](../examples/soda-plugins/lib/sodap/Conversion/DataflowToLLVM/Pipelines.cpp) (`sodap-reusable-operator-pipeline`) | Generate runtime loop bounds and DMA addresses, fixed local tiles, and bounds handling for tails |
 | [Runtime](../examples/soda-plugins/lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp) | Validate descriptors, encode configuration, launch and acknowledge sequential invocations on one instance |
 | [Shared ABI](../examples/soda-plugins/include/sodap/ExecutionEngine/ReusableGemmABI.h) | Define one versioned header for the compiler and runtime |
 | [ESP adapter](../examples/esp-validation/single-kernel/packed_dma64.sv) | Carry the header and matrix traffic through the existing four streams; no extra socket registers |
