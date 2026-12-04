@@ -6,9 +6,6 @@ The `esp` backend now builds the matching host and accelerator from the same
 outlined kernel. Shapes and DMA offsets remain compile-time constants. Each
 benchmark needs its own generated IP and matching ESP SoC/bitstream.
 
-See [the local LCS validation report](ESPLCSValidation.md) for the tested MINI
-subset, remaining failures and the distinction between component and SoC tests.
-
 `--backend esp` requires `--esp_mode`: `single-kernel`, described below, keeps
 fixed shapes and offsets; `reusable` generates one run-time-configurable engine
 per operator family and a host that invokes them. [ESPFlow.md](ESPFlow.md) is
@@ -105,13 +102,6 @@ directory. It requires ModelSim, the ESP RISC-V libraries/toolchain, and LLD
 ISA attributes; the runner uses LLD without modifying the generated object.
 There is no artificial stall by default; `GEMM_STALL=50000` enables a stress
 run that must not be used as a performance measurement.
-
-The initial nine-kernel LLVM coverage and four multibuffering failures are
-recorded in [ESPLCSValidation.md](ESPLCSValidation.md). The subsequent local
-reconciliation and MLIR fixes, including the remaining Bambu and numerical
-failures, are tracked in [ESPPR17Reconciliation.md](ESPPR17Reconciliation.md).
-The completed ten-kernel SMALL simulation and bitstream campaign is documented
-in [ESPSmallCampaign.md](ESPSmallCampaign.md).
 
 ## Existing FFN flow
 

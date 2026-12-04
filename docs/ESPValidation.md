@@ -7,12 +7,6 @@ documents the integration of supplied host LLVM IR and Bambu RTL with ESP.
 The hardware-free checks below are runnable tests, not a newly installed CI job.
 The mock checks the host/runtime interface; it does not compute GEMM.
 
-**Latest board evidence (17 September 2026):** see
-[ESP PolyBench CLI validation](ESPPolyBenchValidation.md) for the 13-kernel
-generation recipe, 31 linked artifacts and 28 completed board cases (25 accuracy
-passes). It includes the UART log, numerical/timing tables, campaign support
-prerequisites and explicit exclusions.
-
 **Upstream refresh (3 November 2026):** the PR branch now includes upstream main
 at `c533c3b`. On `agostini01/soda-trixie:v19.03`, the plugin built successfully,
 all 42 plugin lit tests passed, and 139 CLI tests passed (one SiliconCompiler execution test deselected).

@@ -1,7 +1,6 @@
 // Schedules for scripts/tosa_to_lcs.sh. The new flow runs one of the
 // partitions; the compiler picks the entry (@tasks, @tasks_gemm, @tasks_conv). @tile, @promote,
-// @multibuffer and @split are the old flow's (step 7 of
-// docs/LinalgToLCSPlan.md drops them).
+// @multibuffer and @split are the old flow's.
 module attributes {transform.with_named_sequence} {
   // for i, j (TxT): C tile = fill; for k (T): C tile += A tile * B tile. T is
   // the largest divisor of the loop ranges up to 10: 4 on the LCS sizes.
@@ -43,7 +42,7 @@ module attributes {transform.with_named_sequence} {
     transform.yield
   }
 
-  // trmm as in docs/LinalgToLCSPlan.md: the transpose with its producer
+  // trmm: the transpose with its producer
   // (A_lower), the matmul with its consumer (the epilogue). Meant for one
   // linalg.transpose and one linalg.matmul: without them the handles are
   // empty and this is the default partition.

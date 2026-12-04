@@ -8,7 +8,7 @@
 //
 // The prefix of an access to a buffer shared by the tasks of a dispatch: the
 // outer loops of the task stepping through the buffer a block at a time (see
-// "Ping-pong buffers and the load scheduler" in docs/LinalgToLCSPlan.md).
+// the sodap-dataflow-ping-pong pass description in Passes.td).
 //
 //===----------------------------------------------------------------------===//
 

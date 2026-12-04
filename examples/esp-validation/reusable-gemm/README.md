@@ -1,6 +1,6 @@
 # Reusing one GEMM accelerator
 
-`gemmreuse` follows the existing PolyBench Python catalog, dataset, experiment,
+`gemmreuse` (`benches/operator_reuse`) follows the catalog, dataset, experiment,
 test-data, and numerical-check interfaces. It is an additional validation app,
 not an upstream PolyBench kernel. It computes `H = A @ B; Y = H @ W` and returns
 both tensors so that validation checks the intermediate as well as the result.
@@ -172,4 +172,4 @@ simulation-library installation. Always choose a fresh system run directory.
 ## Local results
 
 The current run and artifact paths are recorded in
-[ESPReusableGemmValidation.md](../../../docs/ESPReusableGemmValidation.md).
+[ESPReuseLCSIntegration.md](../../../docs/ESPReuseLCSIntegration.md).

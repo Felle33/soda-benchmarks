@@ -145,9 +145,7 @@ are preserved with the report.
 
 The source changes are presented as focused commits based on Tommaso's
 `33266a9`. The original integration at `85ec87d` and its measured build outputs
-remain preserved separately. The [emilia tutorial](ESPSynthesisSimulation.md)
-identifies the new independent review checkout and provides source-contained
-helpers for building and simulating it. The review also fixes Make dependency
+remain preserved separately. The review also fixes Make dependency
 tracking for `LCS_GEMM_SCHEDULE`, so changing schedules regenerates the hardware.
 
 Raw results are stored in the linked, immutable publication snapshot rather

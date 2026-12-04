@@ -1,6 +1,6 @@
 # ESP validation convenience entry point
 
-For synthesis followed by ESP full-system simulation on emilia, start with the [step-by-step tutorial](../../docs/ESPSynthesisSimulation.md).
+For the flow, its RTL tests and full-system simulation, see [the ESP flow](../../docs/ESPFlow.md).
 
 The regression tests live in `examples/soda-plugins/test/sodap/ESP/` and run
 through lit, including the `mlir-cpu-runner` ABI test and native profiler test.

@@ -425,7 +425,13 @@ memory model, add ESP's own override to the `make` command, for 16 MiB:
 - Single-kernel mode has no partial tiles: tile sizes must divide the tensor dimensions.
 - The addition engine's tile is one row of at most 4096 elements.
 - Only the 64-bit DMA width is qualified on FPGA.
-- Four catalog kernels are not lowered in single-kernel mode: bicg, gemmreuse, gemver, mvt.
+- Four catalog kernels are not lowered in single-kernel mode: bicg, gemmreuse, gemver, mvt. For bicg and mvt,
+  Bambu (`agostini01/soda-trixie:v19.03`) fails before generating RTL, with an `absl` hash-map `at` exception in
+  `BuildVirtualPhi::InternalExec()`. gemver SMALL produced RTL but failed the numerical check (76 of 120 outputs,
+  maximum absolute error 0.094 against a 1e-3 tolerance).
+- ESP's native DMA socket serves one transaction at a time: once it accepts a write request it waits for that
+  write's data before serving reads. A store therefore publishes its DMA request only after its producer's output
+  is ready (`store-dma-admission.mlir`); a write published earlier deadlocks against the reads that compute its data.
 - The `binary` stage exists for the single-kernel mode only and needs a configured ESP SoC and its RISC-V
   toolchain. The tests run the link wrapper with stand-in tools; a real link needs ESP.
 - Reusable mode has no general CPU fallback and no broadcast addition; see the table in "Reusable mode".

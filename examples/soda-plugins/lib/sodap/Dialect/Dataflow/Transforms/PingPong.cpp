@@ -8,8 +8,7 @@
 //
 // Turn each buffer shared by the tasks of a dispatch into two slots of the
 // tile they exchange, with a depth-1 token stream per reader carrying the
-// slot (see the pass description, and "Ping-pong buffers and the load
-// schedule" in docs/LinalgToLCSPlan.md).
+// slot (see the pass description in Passes.td).
 //
 //===----------------------------------------------------------------------===//
 

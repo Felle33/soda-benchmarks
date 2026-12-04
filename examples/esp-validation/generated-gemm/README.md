@@ -36,8 +36,8 @@ is not reconstructed by this example.
 * Write descriptors are accepted locally and issued to ESP only after a complete
   output chunk is buffered. Larger writes are split into bounded chunks. This
   prevents an early write command from occupying ESP's native DMA engine while
-  the core still needs reads to produce the output; see
-  [the GESUMMV regression](../../../docs/ESPNativeDMAWriteBuffer.md).
+  the core still needs reads to produce the output; see "Known limitations" in
+  [the ESP flow](../../../docs/ESPFlow.md).
 
 The runtime still permits **one live shared buffer**. Sequential alloc/run/free
 calls work, but ESP's baremetal bump allocator may not reclaim memory on free.
