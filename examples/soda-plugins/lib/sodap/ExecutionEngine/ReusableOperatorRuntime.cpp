@@ -3,17 +3,12 @@
 #include "sodap/ExecutionEngine/ESPRuntime.h"
 #include <algorithm>
 #include <cfloat>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #ifdef SODAP_OP_PROFILE
 #include "sodap/ExecutionEngine/esp_prof.h"
-#endif
-
-#if defined(SODAP_OP_CPU_ONLY) && (defined(SODAP_OP_EXTERNAL_EXECUTOR) || defined(SODAP_OP_VERIFY_RTL))
-#error CPU-only execution cannot be combined with an RTL executor
 #endif
 
 #if defined(__riscv) && !defined(SODAP_OP_CPU_ONLY)
@@ -26,6 +21,12 @@ extern "C" {
 #error Define SODAP_ESP_DEVICE_ID and SODAP_ESP_DEVICE_NAME for the operator socket
 #endif
 #endif
+
+// Stage timing hooks, one stage per operator run. The board driver
+// (examples/esp-validation/operators/baremetal_main.c) defines them; elsewhere
+// they do nothing.
+extern "C" __attribute__((weak)) void esp_op_profile_begin(int64_t) {}
+extern "C" __attribute__((weak)) void esp_op_profile_end(int64_t) {}
 
 namespace {
 struct ProfileRegion {
@@ -72,11 +73,6 @@ struct Context {
   bool running;
   bool separateDevices;
   uint32_t operatorInstances[3]; // conv, add, gemm
-  int64_t outputOffset;
-  uint64_t outputElements;
-#if defined(SODAP_OP_VERIFY_RTL) && !defined(__riscv)
-  uint32_t *savedOutput;
-#endif
   Context *next;
 #ifdef SODAP_OP_ESP_HW
   esp_device *devices, *device;
@@ -127,7 +123,7 @@ TensorLayout &layout(Context &ctx,int64_t offset) {
   fail("packed tensor layout is not registered");
 }
 void columns(Context &ctx,int64_t offset,uint64_t count) {
-  if(ctx.dmaWidth && layout(ctx,offset).columns!=count)
+  if(layout(ctx,offset).columns!=count)
     fail("operator shape disagrees with packed tensor row layout");
 }
 uint64_t product(std::initializer_list<int64_t> dimensions) {
@@ -140,16 +136,9 @@ uint64_t product(std::initializer_list<int64_t> dimensions) {
   return count;
 }
 uint64_t check(Context &ctx, int64_t offset, uint64_t elements) {
-  if(ctx.dmaWidth) {
-    auto &t=layout(ctx,offset);
-    if(ctx.running || elements>t.elements)fail("packed tensor exceeds registered layout");
-    return offset+t.bytes;
-  }
-  if (ctx.running || offset < 0 || offset % OP_SLOT_BYTES ||
-      uint64_t(offset) > ctx.bytes - OP_HEADER_BYTES ||
-      elements > (ctx.bytes - OP_HEADER_BYTES - offset) / OP_SLOT_BYTES)
-    fail("tensor exceeds arena or is misaligned");
-  return offset + elements * OP_SLOT_BYTES;
+  auto &t=layout(ctx,offset);
+  if(ctx.running || elements>t.elements)fail("packed tensor exceeds registered layout");
+  return offset+t.bytes;
 }
 void disjoint(int64_t a, uint64_t ae, int64_t c, uint64_t ce) {
   if (uint64_t(a) < ce && uint64_t(c) < ae) fail("output overlaps an input");
@@ -163,11 +152,8 @@ void spatial(std::initializer_list<int64_t> values, bool allowZero = false) {
       fail("invalid spatial parameter");
 }
 uint32_t wordAddress(int64_t offset) { return (offset + OP_HEADER_BYTES) / 4; }
-uint32_t wireAddress(Context &ctx,int64_t offset) {
-  return ctx.dmaWidth ? offset+OP_HEADER_BYTES : wordAddress(offset);
-}
+uint32_t wireAddress(int64_t offset) { return offset+OP_HEADER_BYTES; }
 uint64_t elementAddress(Context &ctx,int64_t offset,uint64_t index) {
-  if(!ctx.dmaWidth)return wordAddress(offset)+index*2;
   auto &t=layout(ctx,offset);
   if(index>=t.elements)fail("packed tensor index exceeds layout");
   return wordAddress(offset)+(index/t.columns)*t.rowWords+index%t.columns;
@@ -185,32 +171,27 @@ void write(Context &ctx, int64_t offset, uint64_t index, float value) {
   uint32_t bits;
   std::memcpy(&bits, &value, 4);
   p[0] = bits;
-  if(!ctx.dmaWidth)p[1] = 0;
 }
 // Construct only after check()/disjoint(): metadata and bounds are validated
 // once per CPU operation, rather than rediscovered for every scalar access.
 struct TensorView {
   uint32_t *base;
-  uint64_t columns,rowWords,step;
-  TensorView(Context &ctx,int64_t offset,uint64_t elements)
-      : base(ctx.arena+wordAddress(offset)),columns(elements),
-        rowWords(elements*2),step(ctx.dmaWidth?1:2) {
-    if(ctx.dmaWidth) {
-      auto &t=layout(ctx,offset);columns=t.columns;rowWords=t.rowWords;
-    }
+  uint64_t columns,rowWords;
+  TensorView(Context &ctx,int64_t offset)
+      : base(ctx.arena+wordAddress(offset)) {
+    auto &t=layout(ctx,offset);columns=t.columns;rowWords=t.rowWords;
   }
-  bool dense() const { return rowWords==columns*step; }
+  bool dense() const { return rowWords==columns; }
   uint64_t address(uint64_t index) const {
-    return dense()?index*step:(index/columns)*rowWords+(index%columns)*step;
+    return dense()?index:(index/columns)*rowWords+index%columns;
   }
   bool rowCompatible(uint64_t cols) const {return dense() || columns==cols;}
-  uint64_t stride(uint64_t cols) const {return dense()?cols*step:rowWords;}
+  uint64_t stride(uint64_t cols) const {return dense()?cols:rowWords;}
   float get(uint64_t at) const {
     uint32_t bits=base[at];float value;std::memcpy(&value,&bits,4);return value;
   }
   void put(uint64_t at,float value) const {
     uint32_t bits;std::memcpy(&bits,&value,4);base[at]=bits;
-    if(step==2)base[at+1]=0;
   }
 };
 void copyRange(const TensorView &src,uint64_t si,const TensorView &dst,uint64_t di,uint64_t count) {
@@ -219,9 +200,7 @@ void copyRange(const TensorView &src,uint64_t si,const TensorView &dst,uint64_t 
     if(!src.dense())chunk=std::min(chunk,src.columns-si%src.columns);
     if(!dst.dense())chunk=std::min(chunk,dst.columns-di%dst.columns);
     auto *s=src.base+src.address(si),*d=dst.base+dst.address(di);
-    for(uint64_t i=0;i<chunk;++i,s+=src.step,d+=dst.step) {
-      *d=*s;if(dst.step==2)d[1]=0;
-    }
+    std::copy(s,s+chunk,d);
     si+=chunk;di+=chunk;count-=chunk;
   }
 }
@@ -232,32 +211,20 @@ float activation(float value, int64_t relu) {
 void header(Context &ctx, uint32_t magic) {
   std::memset(ctx.arena, 0, OP_HEADER_BYTES);
   ctx.arena[0] = magic;
-  ctx.arena[2] = ctx.dmaWidth ? OP_PACKED_VERSION : OP_VERSION;
-  if(ctx.dmaWidth)ctx.arena[2*OP_DMA_WIDTH]=ctx.dmaWidth;
+  ctx.arena[2] = OP_PACKED_VERSION;
+  ctx.arena[2*OP_DMA_WIDTH]=ctx.dmaWidth;
 }
 void field(Context &ctx, unsigned index, uint32_t value) { ctx.arena[index * 2] = value; }
-bool launch(Context &ctx, const char *kind, int64_t outputOffset, uint64_t outputElements) {
+bool launch(Context &ctx, const char *kind) {
   ctx.running = true;
-  ctx.outputOffset = outputOffset;
-  ctx.outputElements = outputElements;
-#if defined(SODAP_OP_VERIFY_RTL) && !defined(__riscv)
-  if(ctx.arena[0]==GEMM_MAGIC && ctx.arena[2*GEMM_FIELD_HAS_C]==0x3f800000) {
-    ctx.savedOutput=static_cast<uint32_t *>(allocate(outputElements*4));
-    for(uint64_t i=0;i<outputElements;++i)
-      ctx.savedOutput[i]=ctx.arena[elementAddress(ctx,outputOffset,i)];
-  }
-#endif
-#ifdef SODAP_OP_TRACE
-  std::printf("OP_CONFIG call=%u",ctx.invocations);
-  for(unsigned i=0;i<24;++i) std::printf(" %x",ctx.arena[2*i]);
-  std::printf("\n");
-#endif
   unsigned family=ctx.arena[0]==OP_CONV_MAGIC?0:ctx.arena[0]==OP_ADD_MAGIC?1:2;
   OP_LOG("%s launch=%u kind=%s instance=%u socket=%u\n",
               executionPrefix, ctx.invocations, kind, ctx.operatorInstances[family], ctx.instance);
 #ifndef __riscv
   std::fflush(stdout);
 #endif
+  // The stage the board driver times: the run of one operator, on its engine or on the CPU.
+  esp_op_profile_begin(ctx.invocations);
 #ifdef SODAP_OP_ESP_HW
   if(ctx.separateDevices) {
     unsigned index=ctx.arena[0]==OP_CONV_MAGIC?0:ctx.arena[0]==OP_ADD_MAGIC?1:2;
@@ -270,46 +237,12 @@ bool launch(Context &ctx, const char *kind, int64_t outputOffset, uint64_t outpu
   iowrite32(ctx.device, CMD_REG, 0);
   __asm__ volatile("fence iorw, iorw" ::: "memory");
   return true;
-#elif defined(SODAP_OP_EXTERNAL_EXECUTOR) && !defined(SODAP_OP_VERIFY_RTL) && !defined(SODAP_OP_CPU_ONLY)
-  esp_op_execute_rtl(ctx.arena, ctx.bytes);
-  return true;
 #else
   return false;
 #endif
 }
 void complete(Context &ctx) {
-#if defined(SODAP_OP_VERIFY_RTL) && !defined(__riscv)
-  // In verification mode launch() requests the native oracle first. Preserve
-  // its output, poison C, then run RTL. Every subsequent graph node consumes
-  // the RTL result; the oracle is used only for the per-invocation assertion.
-  auto *expected=static_cast<float *>(allocate(ctx.outputElements*sizeof(float)));
-  for(uint64_t i=0;i<ctx.outputElements;++i) {
-    expected[i]=read(ctx,ctx.outputOffset,i);
-    ctx.arena[elementAddress(ctx,ctx.outputOffset,i)]=ctx.savedOutput?ctx.savedOutput[i]:0x7fc00000;
-  }
-  esp_op_execute_rtl(ctx.arena,ctx.bytes);
-  float maxError=0;
-  for(uint64_t i=0;i<ctx.outputElements;++i) {
-    float actual=read(ctx,ctx.outputOffset,i), error=std::fabs(actual-expected[i]);
-    bool sameNaN=std::isnan(actual) && std::isnan(expected[i]);
-    if(!sameNaN && (!std::isfinite(actual) || !std::isfinite(expected[i]) || error>1e-4f+1e-4f*std::fabs(expected[i]))) {
-      std::printf("RTL mismatch invocation=%u element=%lu actual=%g expected=%g\n",
-                  ctx.invocations,(unsigned long)i,double(actual),double(expected[i]));
-      fail("RTL output differs from operator oracle");
-    }
-    maxError=std::max(maxError,error);
-  }
-  release(expected);
-  release(ctx.savedOutput);ctx.savedOutput=nullptr;
-  std::printf("REUSABLE_OP RTL_CHECK elements=%lu max_error=%g\n",
-              (unsigned long)ctx.outputElements,double(maxError));
-#endif
-#ifdef SODAP_OP_TRACE
-  std::printf("OP_OUTPUT call=%u",ctx.invocations);
-  for(uint64_t i=0;i<std::min(ctx.outputElements,uint64_t(16));++i)
-    std::printf(" %x",ctx.arena[elementAddress(ctx,ctx.outputOffset,i)]);
-  std::printf("\n");
-#endif
+  esp_op_profile_end(ctx.invocations);
   ctx.running = false;
   ++ctx.invocations;
   OP_LOG("%s complete=%u socket=%u\n", executionPrefix, ctx.invocations, ctx.instance);
@@ -320,24 +253,20 @@ void complete(Context &ctx) {
 void copy(int64_t handle, int64_t offset, int64_t rank, void *desc, bool in) {
   Context &ctx = lookup(handle);
   check(ctx, offset, 0);
-  if(ctx.dmaWidth) {
-    auto &t=layout(ctx,offset);
-    if(!sodap::copyMemRefF32Packed(rank,desc,ctx.arena,
-        OP_HEADER_BYTES+offset+t.bytes,OP_HEADER_BYTES+offset,in,ctx.dmaWidth,t.columns))
-      fail("invalid packed tensor copy");
-  } else if (!sodap::copyMemRefF32(rank, desc, ctx.arena, ctx.bytes / 4,
-                           wordAddress(offset), in, 2)) fail("invalid tensor copy");
+  auto &t=layout(ctx,offset);
+  if(!sodap::copyMemRefF32Packed(rank,desc,ctx.arena,
+      OP_HEADER_BYTES+offset+t.bytes,OP_HEADER_BYTES+offset,in,ctx.dmaWidth,t.columns))
+    fail("invalid packed tensor copy");
 }
 } // namespace
 
 static int64_t openContext(int64_t bytes,int64_t instance,unsigned width,
-    bool separate=false,int64_t conv=0,int64_t add=0,int64_t gemm=0) {
+    bool separate,int64_t conv,int64_t add,int64_t gemm) {
   ProfileRegion allocation(5); // ESP_PROF_ALLOC: context, arena and page table.
-  if(width && !sodap::DmaTransport{width}.valid())fail("invalid DMA width");
 #ifdef SODAP_OP_ESP_HW
-  if(width && width!=64)fail("ESP backend supports packed DMA64 only");
+  if(width!=64)fail("ESP backend supports packed DMA64 only");
 #endif
-  if (bytes <= 0 || bytes > (1 << 30) - OP_HEADER_BYTES || bytes % (width?width/8:8) ||
+  if (bytes <= 0 || bytes > (1 << 30) - OP_HEADER_BYTES || bytes % (width/8) ||
       instance < 0 || instance > UINT32_MAX) fail("invalid arena or instance");
   for (auto *p = live; p; p = p->next)
     if (p->instance == instance) fail("socket already owned");
@@ -414,13 +343,6 @@ static int64_t openContext(int64_t bytes,int64_t instance,unsigned width,
   OP_LOG("%s open socket=%u arena_bytes=%u engines=conv:1,add:1,gemm:1 separate=%u\n", executionPrefix, ctx->instance, ctx->bytes, separate);
   return reinterpret_cast<intptr_t>(ctx);
 }
-extern "C" int64_t esp_op_open(int64_t bytes,int64_t instance) {
-  return openContext(bytes,instance,0);
-}
-extern "C" int64_t esp_op_open_packed(int64_t bytes,int64_t instance,int64_t width) {
-  if(width<=0 || width>UINT32_MAX || !sodap::DmaTransport{unsigned(width)}.valid())fail("invalid DMA width");
-  return openContext(bytes,instance,unsigned(width));
-}
 extern "C" int64_t esp_op_open_devices(int64_t bytes,int64_t width,
     int64_t conv,int64_t add,int64_t gemm) {
   if(width<=0 || width>UINT32_MAX || !sodap::DmaTransport{unsigned(width)}.valid())fail("invalid DMA width");
@@ -456,7 +378,7 @@ extern "C" void esp_op_select_device(int64_t h,int64_t family,int64_t instance) 
 
 extern "C" void esp_op_tensor(int64_t handle,int64_t offset,int64_t elements,int64_t cols) {
   Context &ctx=lookup(handle);
-  if(!ctx.dmaWidth || ctx.running || offset<0 || offset%(ctx.dmaWidth/8) ||
+  if(ctx.running || offset<0 || offset%(ctx.dmaWidth/8) ||
       elements<=0 || cols<=0 || elements%cols)fail("invalid packed tensor registration");
   uint64_t rowWords,bytes;
   if(!sodap::DmaTransport{ctx.dmaWidth}.rowWords(cols,rowWords) || rowWords>ctx.bytes/4 ||
@@ -478,7 +400,7 @@ extern "C" void esp_op_repack(int64_t handle,int64_t a,int64_t c,int64_t element
   Context &ctx=lookup(handle);
   auto ae=check(ctx,a,product({elements})),ce=check(ctx,c,product({elements}));
   disjoint(a,ae,c,ce);
-  copyRange(TensorView(ctx,a,elements),0,TensorView(ctx,c,elements),0,elements);
+  copyRange(TensorView(ctx,a),0,TensorView(ctx,c),0,elements);
 }
 
 extern "C" void esp_op_concat(int64_t handle,int64_t a,int64_t b,int64_t c,
@@ -490,7 +412,7 @@ extern "C" void esp_op_concat(int64_t handle,int64_t a,int64_t b,int64_t c,
   auto be=check(ctx,b,product({outer,bAxis,inner}));
   auto ce=check(ctx,c,product({outer,aAxis+bAxis,inner}));
   disjoint(a,ae,c,ce);disjoint(b,be,c,ce);
-  TensorView av(ctx,a,outer*aa),bv(ctx,b,outer*bb),cv(ctx,c,outer*(aa+bb));
+  TensorView av(ctx,a),bv(ctx,b),cv(ctx,c);
   for(int64_t o=0;o<outer;++o) {
     copyRange(av,o*aa,cv,o*(aa+bb),aa);
     copyRange(bv,o*bb,cv,o*(aa+bb)+aa,bb);
@@ -524,25 +446,14 @@ extern "C" void esp_op_close(int64_t handle) {
 extern "C" void esp_op_copy_in(int64_t h, int64_t o, int64_t r, void *d) { ProfileRegion packing(1);copy(h,o,r,d,true); }
 extern "C" void esp_op_copy_out(int64_t h, int64_t o, int64_t r, void *d) { ProfileRegion unpacking(3);copy(h,o,r,d,false); }
 
-extern "C" void esp_op_conv(int64_t handle, int64_t a, int64_t w, int64_t bias, int64_t c,
+// The weights are a matrix [KH*KW*IC, OC], packed once (descriptor v4).
+extern "C" void esp_op_conv_matrix(int64_t handle, int64_t a, int64_t w, int64_t bias, int64_t c,
     int64_t n, int64_t ih, int64_t iw, int64_t ic, int64_t oc, int64_t kh, int64_t kw,
     int64_t oh, int64_t ow, int64_t sh, int64_t sw, int64_t pt, int64_t pl,
     int64_t dh, int64_t dw, int64_t relu) {
   flag(relu);
-  esp_op_conv_activation(handle,a,w,bias,c,n,ih,iw,ic,oc,kh,kw,oh,ow,sh,sw,pt,pl,dh,dw,relu,0);
-}
-static void convActivation(int64_t handle, int64_t a, int64_t w, int64_t bias, int64_t c,
-    int64_t n, int64_t ih, int64_t iw, int64_t ic, int64_t oc, int64_t kh, int64_t kw,
-    int64_t oh, int64_t ow, int64_t sh, int64_t sw, int64_t pt, int64_t pl,
-    int64_t dh, int64_t dw, int64_t mode, int64_t alpha_bits, bool matrix) {
-  if (mode < OP_ACT_NONE || mode > OP_ACT_LEAKY_RELU || alpha_bits < 0 || alpha_bits > UINT32_MAX)
-    fail("invalid convolution activation");
-  uint32_t bits=uint32_t(alpha_bits);
-  float alpha;
-  std::memcpy(&alpha,&bits,4);
-  if (!std::isfinite(alpha) || alpha < 0 || alpha > 1) fail("invalid LeakyReLU slope");
   Context &ctx = lookup(handle);
-  columns(ctx,a,ic);columns(ctx,w,matrix?oc:ic);columns(ctx,bias,oc);columns(ctx,c,oc);
+  columns(ctx,a,ic);columns(ctx,w,oc);columns(ctx,bias,oc);columns(ctx,c,oc);
   auto ae = check(ctx,a,product({n,ih,iw,ic}));
   auto we = check(ctx,w,product({oc,kh,kw,ic}));
   auto be = check(ctx,bias,product({oc}));
@@ -550,20 +461,15 @@ static void convActivation(int64_t handle, int64_t a, int64_t w, int64_t bias, i
   disjoint(a,ae,c,ce); disjoint(w,we,c,ce); disjoint(bias,be,c,ce);
   spatial({sh,sw,dh,dw}); spatial({pt,pl},true);
   header(ctx,OP_CONV_MAGIC);
-  if(matrix) {
-    if(!ctx.dmaWidth)fail("matrix-view convolution requires packed transport");
-    field(ctx,1,CONV_MATRIX_VERSION);
-    field(ctx,CONV_PIXELS,product({oh,ow}));
-    field(ctx,CONV_REDUCTION,product({kh,kw,ic}));
-  }
-  if (!ctx.dmaWidth && mode == OP_ACT_LEAKY_RELU) field(ctx,1,CONV_VERSION);
-  const int64_t dims[] = {n,ih,iw,ic,oc,kh,kw,oh,ow,sh,sw,pt,pl,dh,dw,mode};
+  field(ctx,1,CONV_MATRIX_VERSION);
+  field(ctx,CONV_PIXELS,product({oh,ow}));
+  field(ctx,CONV_REDUCTION,product({kh,kw,ic}));
+  const int64_t dims[] = {n,ih,iw,ic,oc,kh,kw,oh,ow,sh,sw,pt,pl,dh,dw,relu};
   for (unsigned i=0;i<16;++i) field(ctx,CONV_N+i,dims[i]);
-  field(ctx,CONV_A,wireAddress(ctx,a)); field(ctx,CONV_W,wireAddress(ctx,w));
-  field(ctx,CONV_BIAS,wireAddress(ctx,bias)); field(ctx,CONV_C,wireAddress(ctx,c));
-  field(ctx,CONV_ALPHA,bits);
-  field(ctx,CONV_ACTIVATION_FP,mode==OP_ACT_RELU?0x3f800000:0);
-  if (!launch(ctx,"conv",c,product({n,oh,ow,oc}))) {
+  field(ctx,CONV_A,wireAddress(a)); field(ctx,CONV_W,wireAddress(w));
+  field(ctx,CONV_BIAS,wireAddress(bias)); field(ctx,CONV_C,wireAddress(c));
+  field(ctx,CONV_ACTIVATION_FP,relu?0x3f800000:0);
+  if (!launch(ctx,"conv")) {
     for (int64_t batch=0;batch<n;++batch)
       for (int64_t y=0;y<oh;++y)
         for (int64_t x=0;x<ow;++x)
@@ -574,115 +480,76 @@ static void convActivation(int64_t handle, int64_t a, int64_t w, int64_t bias, i
               for (int64_t kx=0;kx<kw;++kx) {
                 int64_t sx=x*sw+kx*dw-pl;
                 bool valid=sy>=0 && sy<ih && sx>=0 && sx<iw;
-                if (!valid && !matrix) continue;
                 uint64_t ai=((batch*ih+sy)*iw+sx)*ic;
-                uint64_t wi=((channel*kh+ky)*kw+kx)*ic;
                 for (int64_t q=0;q<ic;++q) {
-                  uint64_t weight=matrix?((ky*kw+kx)*ic+q)*oc+channel:wi+q;
+                  uint64_t weight=((ky*kw+kx)*ic+q)*oc+channel;
                   sum=sum+(valid?read(ctx,a,ai+q):0.0f)*read(ctx,w,weight);
                 }
               }
             }
-            float value=sum+read(ctx,bias,channel);
-            if (mode == OP_ACT_LEAKY_RELU)
-              value=(value < 0 ? 0.0f : value) + (value < 0 ? value : 0.0f)*alpha;
-            else value=activation(value,mode);
-            write(ctx,c,((batch*oh+y)*ow+x)*oc+channel,value);
+            write(ctx,c,((batch*oh+y)*ow+x)*oc+channel,activation(sum+read(ctx,bias,channel),relu));
           }
   }
   complete(ctx);
-}
-extern "C" void esp_op_conv_activation(int64_t handle, int64_t a, int64_t w, int64_t bias, int64_t c,
-    int64_t n, int64_t ih, int64_t iw, int64_t ic, int64_t oc, int64_t kh, int64_t kw,
-    int64_t oh, int64_t ow, int64_t sh, int64_t sw, int64_t pt, int64_t pl,
-    int64_t dh, int64_t dw, int64_t mode, int64_t alpha_bits) {
-  convActivation(handle,a,w,bias,c,n,ih,iw,ic,oc,kh,kw,oh,ow,sh,sw,pt,pl,dh,dw,mode,alpha_bits,false);
-}
-extern "C" void esp_op_conv_matrix(int64_t handle, int64_t a, int64_t w, int64_t bias, int64_t c,
-    int64_t n, int64_t ih, int64_t iw, int64_t ic, int64_t oc, int64_t kh, int64_t kw,
-    int64_t oh, int64_t ow, int64_t sh, int64_t sw, int64_t pt, int64_t pl,
-    int64_t dh, int64_t dw, int64_t relu) {
-  flag(relu);
-  convActivation(handle,a,w,bias,c,n,ih,iw,ic,oc,kh,kw,oh,ow,sh,sw,pt,pl,dh,dw,relu,0,true);
 }
 extern "C" void esp_op_add(int64_t handle, int64_t a, int64_t b, int64_t c,
     int64_t count, int64_t relu) {
   Context &ctx=lookup(handle);
   auto size=product({count}), ae=check(ctx,a,size), be=check(ctx,b,size), ce=check(ctx,c,size);
   disjoint(a,ae,c,ce); disjoint(b,be,c,ce); flag(relu);
-  if(ctx.dmaWidth) {
-    columns(ctx,b,layout(ctx,a).columns);columns(ctx,c,layout(ctx,a).columns);
-    if(uint64_t(count)%layout(ctx,a).columns)fail("addition count must contain complete packed rows");
-  }
+  auto &t=layout(ctx,a);
+  columns(ctx,b,t.columns);columns(ctx,c,t.columns);
+  if(uint64_t(count)%t.columns)fail("addition count must contain complete packed rows");
   header(ctx,OP_ADD_MAGIC);
-  if(ctx.dmaWidth) {
-    auto &t=layout(ctx,a);
-    field(ctx,ADD_COLUMNS,t.columns); field(ctx,ADD_ROWS,count/t.columns);
-    field(ctx,ADD_ROW_BYTES,t.rowWords*4);
-    field(ctx,ADD_ACTIVATION_FP,relu?0x3f800000:0);
-  }
-  field(ctx,ADD_COUNT,count); field(ctx,ADD_A,wireAddress(ctx,a)); field(ctx,ADD_B,wireAddress(ctx,b));
-  field(ctx,ADD_C,wireAddress(ctx,c)); field(ctx,ADD_RELU,relu);
-  if (!launch(ctx,"add",c,count))
+  field(ctx,ADD_COLUMNS,t.columns); field(ctx,ADD_ROWS,count/t.columns);
+  field(ctx,ADD_ROW_BYTES,t.rowWords*4);
+  field(ctx,ADD_ACTIVATION_FP,relu?0x3f800000:0);
+  field(ctx,ADD_COUNT,count); field(ctx,ADD_A,wireAddress(a)); field(ctx,ADD_B,wireAddress(b));
+  field(ctx,ADD_C,wireAddress(c)); field(ctx,ADD_RELU,relu);
+  if (!launch(ctx,"add"))
     for (int64_t i=0;i<count;++i) write(ctx,c,i,activation(read(ctx,a,i)+read(ctx,b,i),relu));
   complete(ctx);
 }
+// alpha*A*B + beta*C, descriptor v3. C is the output buffer; has_c is 0 or 1
+// and never inferred from beta.
 static void gemm(int64_t handle, int64_t a, int64_t b, int64_t c,
-    int64_t m, int64_t n, int64_t k, bool source,
-    float alpha=1,float beta=0,float hasC=0) {
+    int64_t m, int64_t n, int64_t k, float alpha, float beta, float hasC) {
   Context &ctx=lookup(handle);
-#ifdef SODAP_OP_PROFILE
-  esp_op_profile_event(1,ctx.invocations);
-#endif
-  if(source && (!ctx.dmaWidth || (hasC!=0 && hasC!=1)))
-    fail("source GEMM requires packed DMA and an explicit C-presence flag");
+  if(hasC!=0 && hasC!=1)fail("GEMM requires an explicit C-presence flag");
   columns(ctx,a,k);columns(ctx,b,n);columns(ctx,c,n);
   auto ae=check(ctx,a,product({m,k})), be=check(ctx,b,product({k,n})), ce=check(ctx,c,product({m,n}));
   disjoint(a,ae,c,ce); disjoint(b,be,c,ce);
   header(ctx,GEMM_MAGIC);
+  field(ctx,GEMM_FIELD_VERSION,GEMM_SOURCE_VERSION); field(ctx,GEMM_FIELD_DMA_WIDTH,ctx.dmaWidth);
   field(ctx,GEMM_FIELD_M,m); field(ctx,GEMM_FIELD_N,n); field(ctx,GEMM_FIELD_K,k);
-  field(ctx,GEMM_FIELD_A,wireAddress(ctx,a)); field(ctx,GEMM_FIELD_B,wireAddress(ctx,b)); field(ctx,GEMM_FIELD_C,wireAddress(ctx,c));
-  if(ctx.dmaWidth) {
-    field(ctx,GEMM_FIELD_VERSION,source?GEMM_SOURCE_VERSION:GEMM_PACKED_VERSION);field(ctx,GEMM_FIELD_DMA_WIDTH,ctx.dmaWidth);
-    uint32_t bits;std::memcpy(&bits,&hasC,4);
-    if(source)field(ctx,GEMM_FIELD_HAS_C,bits);
-    field(ctx,GEMM_FIELD_LDA,layout(ctx,a).rowWords*4);
-    field(ctx,GEMM_FIELD_LDB,layout(ctx,b).rowWords*4);
-    field(ctx,GEMM_FIELD_LDC,layout(ctx,c).rowWords*4);
-  } else {
-    field(ctx,GEMM_FIELD_LDA,k*2);field(ctx,GEMM_FIELD_LDB,n*2);field(ctx,GEMM_FIELD_LDC,n*2);
-  }
-  uint32_t alphaBits,betaBits;
-  std::memcpy(&alphaBits,&alpha,4);std::memcpy(&betaBits,&beta,4);
-  field(ctx,GEMM_FIELD_ALPHA,alphaBits); field(ctx,GEMM_FIELD_BETA,betaBits);
-  if (!launch(ctx,"gemm",c,product({m,n}))) {
-    TensorView av(ctx,a,m*k),bv(ctx,b,k*n),cv(ctx,c,m*n);
+  field(ctx,GEMM_FIELD_A,wireAddress(a)); field(ctx,GEMM_FIELD_B,wireAddress(b)); field(ctx,GEMM_FIELD_C,wireAddress(c));
+  field(ctx,GEMM_FIELD_LDA,layout(ctx,a).rowWords*4);
+  field(ctx,GEMM_FIELD_LDB,layout(ctx,b).rowWords*4);
+  field(ctx,GEMM_FIELD_LDC,layout(ctx,c).rowWords*4);
+  uint32_t alphaBits,betaBits,hasCBits;
+  std::memcpy(&alphaBits,&alpha,4);std::memcpy(&betaBits,&beta,4);std::memcpy(&hasCBits,&hasC,4);
+  field(ctx,GEMM_FIELD_ALPHA,alphaBits); field(ctx,GEMM_FIELD_BETA,betaBits); field(ctx,GEMM_FIELD_HAS_C,hasCBits);
+  if (!launch(ctx,"gemm")) {
+    TensorView av(ctx,a),bv(ctx,b),cv(ctx,c);
     auto as=av.stride(k),bs=bv.stride(n),cs=cv.stride(n);
     for (int64_t i=0;i<m;++i)
       for (int64_t j=0;j<n;++j) {
         float sum=0;
-        for (int64_t q=0;q<k;++q) sum=sum+av.get(i*as+q*av.step)*bv.get(q*bs+j*bv.step);
+        for (int64_t q=0;q<k;++q) sum=sum+av.get(i*as+q)*bv.get(q*bs+j);
         float value=alpha*sum;
-        if(source?hasC!=0:beta!=0)value=beta*cv.get(i*cs+j*cv.step)+value;
-        cv.put(i*cs+j*cv.step,value);
+        if(hasC!=0)value=beta*cv.get(i*cs+j)+value;
+        cv.put(i*cs+j,value);
       }
   }
   complete(ctx);
-#ifdef SODAP_OP_PROFILE
-  esp_op_profile_event(0,ctx.invocations-1);
-#endif
 }
 
-extern "C" void esp_op_gemm(int64_t h,int64_t a,int64_t b,int64_t c,int64_t m,int64_t n,int64_t k) {
-  gemm(h,a,b,c,m,n,k,false);
-}
 extern "C" void esp_op_gemm_source(int64_t h,int64_t a,int64_t b,int64_t c,int64_t m,int64_t n,int64_t k) {
-  if(!lookup(h).dmaWidth)fail("GEMM source semantics require packed DMA");
-  gemm(h,a,b,c,m,n,k,true);
+  gemm(h,a,b,c,m,n,k,1,0,0);
 }
 extern "C" void esp_op_gemm_full_source(int64_t h,int64_t a,int64_t b,int64_t c,
     int64_t m,int64_t n,int64_t k,float alpha,float beta,float hasC) {
-  gemm(h,a,b,c,m,n,k,true,alpha,beta,hasC);
+  gemm(h,a,b,c,m,n,k,alpha,beta,hasC);
 }
 extern "C" float esp_op_scalar(int64_t h,int64_t offset) {
   Context &ctx=lookup(h);check(ctx,offset,1);
@@ -711,19 +578,18 @@ extern "C" void esp_op_transpose(int64_t handle, int64_t a, int64_t c, int64_t r
   }
   sourceStrides[3]=1;
   for (int i=2;i>=0;--i) sourceStrides[i]=sourceStrides[i+1]*dims[i+1];
-  TensorView av(ctx,a,count),cv(ctx,c,count);
+  TensorView av(ctx,a),cv(ctx,c);
   bool physical=av.rowCompatible(d3);
   if(physical) {
-    sourceStrides[3]=av.step;
+    sourceStrides[3]=1;
     sourceStrides[2]=av.stride(d3);
     for(int axis=1;axis>=0;--axis)sourceStrides[axis]=sourceStrides[axis+1]*dims[axis+1];
   }
   uint64_t coords[4]={},source=0,dest=0,column=0;
   for (uint64_t i=0;i<count;++i) {
     cv.base[dest]=av.base[physical?source:av.address(source)];
-    if(cv.step==2)cv.base[dest+1]=0;
-    dest+=cv.step;
-    if(++column==cv.columns) {column=0;dest+=cv.rowWords-cv.columns*cv.step;}
+    ++dest;
+    if(++column==cv.columns) {column=0;dest+=cv.rowWords-cv.columns;}
     // Odometer traversal preserves arbitrary permutations without decoding
     // the flattened output index with division/remainder for every element.
     for(int axis=3;axis>=0;--axis) {
@@ -741,7 +607,7 @@ extern "C" void esp_op_pool(int64_t handle, int64_t a, int64_t c,
   auto ae=check(ctx,a,product({n,ih,iw,ch})), ce=check(ctx,c,product({n,oh,ow,ch}));
   disjoint(a,ae,c,ce); spatial({kh,kw,sh,sw}); spatial({pt,pl},true); flag(average);
   if (average && (pt || pl)) fail("padded average pooling is unsupported");
-  TensorView av(ctx,a,n*ih*iw*ch),cv(ctx,c,n*oh*ow*ch);
+  TensorView av(ctx,a),cv(ctx,c);
   bool inputRows=av.rowCompatible(ch),outputRows=cv.rowCompatible(ch);
   uint64_t inputStride=av.stride(ch),outputStride=cv.stride(ch);
   float divisor=float(kh*kw);
@@ -755,13 +621,13 @@ extern "C" void esp_op_pool(int64_t handle, int64_t a, int64_t c,
               int64_t sy=y*sh+ky-pt, sx=x*sw+kx-pl;
               if (sy<0 || sy>=ih || sx<0 || sx>=iw) continue;
               uint64_t pixel=(batch*ih+sy)*iw+sx;
-              float item=av.get(inputRows?pixel*inputStride+channel*av.step:
+              float item=av.get(inputRows?pixel*inputStride+channel:
                                 av.address(pixel*ch+channel));
               value=average ? value+item : std::max(value,item);
             }
           if (average) value=value/divisor;
           uint64_t pixel=(batch*oh+y)*ow+x;
-          cv.put(outputRows?pixel*outputStride+channel*cv.step:
+          cv.put(outputRows?pixel*outputStride+channel:
                  cv.address(pixel*ch+channel),value);
         }
   OP_LOG("REUSABLE_OP cpu=%s_pool\n",average?"average":"max");

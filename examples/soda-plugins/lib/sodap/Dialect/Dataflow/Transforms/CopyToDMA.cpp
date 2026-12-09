@@ -445,7 +445,7 @@ struct CopyToDMA : public dataflow::impl::CopyToDMABase<CopyToDMA> {
       }
     }
     // The index and f32 arguments read from the descriptor (an f32 is the
-    // bits of its field's low 32 bits, as esp_gemm_invoke writes alpha).
+    // bits of its field's low 32 bits, as esp_op_gemm_full_source writes alpha).
     SmallVector<std::pair<BlockArgument, int64_t>> scalars;
     for (BlockArgument arg : top.getArguments())
       if (auto field = top.getArgAttrOfType<IntegerAttr>(

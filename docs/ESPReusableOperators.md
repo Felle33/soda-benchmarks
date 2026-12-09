@@ -95,12 +95,11 @@ Its output implements the parameterized computation; it must not substitute
 the shape of one call into the reusable hardware entry point. Parameter
 isolation has no dependency on the selected transformation schedule.
 
-The initial ESP storage format uses the existing DMA64 convention: one
-float32 value in the low 32 bits of each eight-byte slot, with a zero padding
-word. Offsets and row strides in the descriptor are bytes; hardware DMA request
-fields use 32-bit words. Generated configuration and address lowering perform
-this conversion with range and alignment checks; the existing DMA adapter then
-converts word requests to ESP beats. This format is identical across candidates;
+The ESP storage format packs float32 values in rows aligned to the DMA beat
+(two values per beat with DMA64); a row is padded to a whole number of beats.
+Offsets and row strides in the descriptor are bytes; native DMA requests carry a
+beat index and count (`DmaTransport.h`). Generated configuration and address
+lowering perform this conversion with range and alignment checks. This format is identical across candidates;
 internal tile layouts and memory banking remain private to each implementation.
 A later dense format needs an explicit storage-contract change or adapter.
 
@@ -192,20 +191,21 @@ two, or ten devices is a subsequent optimization.
 | Frontend pipeline | Bufferize and preserve individual matmuls; generate host and hardware separately. [`docs/ESPFlow.md`](ESPFlow.md) describes the reusable mode that runs these passes |
 | [Host isolation](../examples/soda-plugins/lib/sodap/Tosa/GraphHost.cpp) (`sodap-tosa-graph-host`) | Emit an explicit instance handle, shared arena lifetime, and one attributed call per matmul; no tile options |
 | [Hardware generation](../examples/soda-plugins/lib/sodap/Conversion/DataflowToLLVM/Pipelines.cpp) (`sodap-reusable-operator-pipeline`) | Generate runtime loop bounds and DMA addresses, fixed local tiles, and bounds handling for tails |
-| [Runtime](../examples/soda-plugins/lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp) | Validate descriptors, encode configuration, launch and acknowledge sequential invocations on one instance |
-| [Shared ABI](../examples/soda-plugins/include/sodap/ExecutionEngine/ReusableGemmABI.h) | Define one versioned header for the compiler and runtime |
+| [Runtime](../examples/soda-plugins/lib/sodap/ExecutionEngine/ReusableOperatorRuntime.cpp) | Register tensor layouts, validate and encode descriptors, launch and acknowledge sequential invocations of the conv, add and GEMM engines on one shared arena; run the CPU operators (pool, transpose, concat, ReLU) |
+| [Shared ABI](../examples/soda-plugins/include/sodap/ExecutionEngine/ReusableOperatorABI.h) | Define the versioned descriptors for the compiler and runtime; the GEMM descriptor is in [ReusableGemmABI.h](../examples/soda-plugins/include/sodap/ExecutionEngine/ReusableGemmABI.h) |
 | [ESP adapter](../examples/esp-validation/single-kernel/packed_dma64.sv) | Carry the header and matrix traffic through the existing four streams; no extra socket registers |
 
-The descriptor occupies the first 128 bytes of the shared arena. Hardware reads
-and latches it at every launch. Fields use the low word of each DMA64 slot;
-addresses and strides on the wire are in 32-bit words. Host API offsets and
-strides are bytes. Configuration therefore uses the existing DMA transport.
+The descriptor occupies the first 256 bytes of the shared arena: 32 eight-byte
+slots, of which the GEMM descriptor uses the first 16. Hardware reads and
+latches it at every launch. Fields use the low word of each slot; addresses and
+strides are bytes, and field 31 records the DMA width. Host API offsets count
+from the end of the descriptor. Configuration therefore uses the existing DMA
+transport.
 
 Isolation currently supports a straight-line graph of static, contiguous f32
 matmuls with zero-initialized, distinct outputs, including batch-one forms
-produced by the Torch frontend. It emits `alpha=1, beta=0`. The hardware/runtime
-also accept row strides and general coefficients, exercised by a separate
-ten-call runtime/RTL suite. Dynamic frontend shapes, arbitrary coefficient
+produced by the Torch frontend. It emits `esp_op_gemm_source` for `A*B` and
+`esp_op_gemm_full_source` for `alpha*A*B + beta*C`. Dynamic frontend shapes, arbitrary coefficient
 fusion, transposition, batching beyond one, concurrent launches, and automatic
 device assignment remain future work.
 

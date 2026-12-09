@@ -339,8 +339,6 @@ def LaunchesToESP : Pass<"sodap-launches-to-esp", "::mlir::ModuleOp"> {
   let options = [
     Option<"argumentOrderFile", "argument-order-file", "std::string", "\"\"",
            "Write the public argument order recorded by kernel outlining">,
-    Option<"invocationsFile", "invocations-file", "std::string", "\"\"",
-           "Export the same checked operator invocation graph used by host lowering">,
     Option<"host", "host", "std::string", /*default=*/"\"forward_kernel\"",
            "New name of the function holding the launches">,
     Option<"profile", "profile", "bool", /*default=*/"false",

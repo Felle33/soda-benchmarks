@@ -238,7 +238,7 @@ void mlir::sodap::registerDataflowToLLVMPipeline() {
         std::string pipeline="func.func(tosa-to-arith,tosa-to-tensor,tosa-to-linalg-named,tosa-to-linalg),"+
           kernel::bufferize()+",sodap-launches-to-esp{host=forward_kernel profile="+
           std::string(o.profile ? "true" : "false")+" dma-word-stride=2 dma-data-width="+std::to_string(o.dmaWidth)+
-          " invocations-file="+o.directory.getValue()+"/invocations.json argument-order-file="+o.directory.getValue()+"/argument_order.txt}";
+          " argument-order-file="+o.directory.getValue()+"/argument_order.txt}";
         if(failed(parsePassPipeline(pipeline,pm))) llvm::report_fatal_error("cannot construct kernel host pipeline");
       });
 

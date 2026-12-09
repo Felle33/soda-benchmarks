@@ -1,10 +1,8 @@
 // The application staged for the ESP bare-metal build holds the runtime sources and every runtime header they
 // include. A header added to the runtime but not staged used to be found only when linking inside ESP.
-// RUN: rm -rf %t.dir && mkdir -p %t.dir/k %t.dir/g && touch %t.dir/testdata.h
+// RUN: rm -rf %t.dir && mkdir -p %t.dir/k && touch %t.dir/testdata.h
 // RUN: env CC=/usr/bin/clang-19 TESTDATA_DIR=%t.dir SODAP_DIR=%S/../../.. bash %S/../../../../../scripts/ll_to_riscv.sh %S/Inputs/staged_kernel.ll %t.dir/k/out/kernel.o 2>&1
 // RUN: python3 %S/Inputs/check_staged_app.py %t.dir/k/out/esp-app EspRuntime.cpp ESPRuntime.h DmaTransport.h esp_prof.c esp_prof.h kernel.o Makefile | FileCheck %s
-// RUN: env CC=/usr/bin/clang-19 TESTDATA_DIR=%t.dir SODAP_DIR=%S/../../.. bash %S/../../../../../scripts/ll_to_riscv.sh %S/Inputs/staged_gemm_kernel.ll %t.dir/g/out/kernel.o 2>&1
-// RUN: python3 %S/Inputs/check_staged_app.py %t.dir/g/out/esp-app ReusableGemmRuntime.cpp ReusableGemmABI.h ReusableGemmProfile.h DmaTransport.h | FileCheck %s
 // RUN: grep -q 'EspRuntime.o: EspRuntime.cpp $(wildcard \*.h)' %t.dir/k/out/esp-app/Makefile
 // RUN: not env CC=/usr/bin/clang-19 SODAP_DIR=%t.dir/nowhere bash %S/../../../../../scripts/ll_to_riscv.sh %S/Inputs/staged_kernel.ll %t.dir/k/out2/kernel.o 2>&1 | FileCheck %s --check-prefix=NORUNTIME
 // Other legal spellings of the include directive, headers that include headers, a sibling included by its bare

@@ -49,7 +49,7 @@ $(ODIR)/esp/%/testdata.h: $(FILE_PATH) $(ODIR)/esp/%/argument_order.txt
 	python $< --emit-testdata $@ --arg-order "$$(cat $(word 2,$^))"
 
 # ll_to_riscv.sh stages the runtime sources and every runtime header they include, so all of them are prerequisites.
-ESP_STAGED_SOURCES = $(SCRIPTS_DIR)/ll_to_riscv.sh $(SCRIPTS_DIR)/lib/soda_testbench_main.c $(wildcard $(SODAP_DIR)/lib/sodap/ExecutionEngine/EspRuntime.cpp $(SODAP_DIR)/lib/sodap/ExecutionEngine/ReusableGemmRuntime.cpp $(SODAP_DIR)/lib/sodap/ExecutionEngine/esp_prof.c $(SODAP_DIR)/include/sodap/ExecutionEngine/*.h)
+ESP_STAGED_SOURCES = $(SCRIPTS_DIR)/ll_to_riscv.sh $(SCRIPTS_DIR)/lib/soda_testbench_main.c $(wildcard $(SODAP_DIR)/lib/sodap/ExecutionEngine/EspRuntime.cpp $(SODAP_DIR)/lib/sodap/ExecutionEngine/esp_prof.c $(SODAP_DIR)/include/sodap/ExecutionEngine/*.h)
 
 $(ODIR)/esp/%/06_kernel_riscv.o: $(ODIR)/esp/%/05_kernel_riscv.ll $(ODIR)/esp/%/testdata.h $(ESP_STAGED_SOURCES)
 	ESP_REQUIRE_DEVICE=1 ESP_APP_NAME=$(ESP_APP_NAME) TESTDATA_DIR=$(@D) $(SCRIPTS_DIR)/ll_to_riscv.sh $< $@
