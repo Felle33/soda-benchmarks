@@ -3,6 +3,7 @@
 // CopyToDMA maps each requested local tile directly to NHWC DRAM coordinates.
 // There is no global im2col tensor, GEMM offload, handwritten LCS schedule or
 // instantiated datapath. Common tiling, task extraction and banking follow.
+#include "sodap/Tosa/Conv.h"
 #include "sodap/Tosa/Passes.h"
 #include "sodap/ExecutionEngine/ReusableOperatorABI.h"
 #include <cfloat>
@@ -26,33 +27,11 @@ struct OutlineConvolutions : impl::TosaOutlineConvolutionsBase<OutlineConvolutio
       CONV_PIXELS,CONV_REDUCTION,CONV_ACTIVATION_FP};
     SmallVector<Attribute> invocations;
     for(auto op:ops) {
-      auto x=dyn_cast<RankedTensorType>(op.getInput().getType());
-      auto w=dyn_cast<RankedTensorType>(op.getWeight().getType());
-      auto y=dyn_cast<RankedTensorType>(op.getType());
-      auto bias=dyn_cast<RankedTensorType>(op.getBias().getType());
-      if(!x || !w || !y || x.getRank()!=4 || w.getRank()!=4 || y.getRank()!=4 ||
-          !x.hasStaticShape() || !w.hasStaticShape() || !y.hasStaticShape() || !x.getElementType().isF32() ||
-          !w.getElementType().isF32() || !y.getElementType().isF32() || !bias ||
-          bias.getRank()!=1 || !bias.getElementType().isF32() || bias.getDimSize(0)!=w.getDimSize(0) ||
-          llvm::any_of(x.getShape(),[](int64_t n){return n<=0;}) ||
-          llvm::any_of(w.getShape(),[](int64_t n){return n<=0;}) ||
-          llvm::any_of(y.getShape(),[](int64_t n){return n<=0;}) ||
-          x.getDimSize(0)!=y.getDimSize(0) || x.getDimSize(3)!=w.getDimSize(3) || w.getDimSize(0)!=y.getDimSize(3)) {
-        op.emitError("unsupported dense NHWC/OHWI FP32 convolution");return signalPassFailure();
-      }
+      if(failed(verifyConv(op)))return signalPassFailure();
+      auto x=cast<RankedTensorType>(op.getInput().getType());
+      auto w=cast<RankedTensorType>(op.getWeight().getType());
+      auto y=cast<RankedTensorType>(op.getType());
       auto s=op.getStride(),p=op.getPad(),d=op.getDilation();
-      if(s.size()!=2 || d.size()!=2 || p.size()!=4 ||
-          llvm::any_of(s,[](int64_t n){return n<=0;}) ||
-          llvm::any_of(d,[](int64_t n){return n<=0;}) ||
-          llvm::any_of(p,[](int64_t n){return n<0;})) {
-        op.emitError("unsupported convolution geometry");return signalPassFailure();
-      }
-      for(unsigned i=0;i<2;++i) {
-        int64_t span=x.getDimSize(i+1)+p[2*i]+p[2*i+1]-(w.getDimSize(i+1)-1)*d[i]-1;
-        if(span<0 || y.getDimSize(i+1)!=span/s[i]+1) {
-          op.emitError("convolution output shape disagrees with geometry");return signalPassFailure();
-        }
-      }
       invocations.push_back(b.getDenseI64ArrayAttr({x.getDimSize(0),x.getDimSize(1),x.getDimSize(2),x.getDimSize(3),
         w.getDimSize(0),w.getDimSize(1),w.getDimSize(2),y.getDimSize(1),y.getDimSize(2),s[0],s[1],p[0],p[2],d[0],d[1],
         y.getDimSize(1)*y.getDimSize(2),w.getDimSize(1)*w.getDimSize(2)*w.getDimSize(3)}));

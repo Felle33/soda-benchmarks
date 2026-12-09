@@ -46,41 +46,35 @@ Value buildGemmBody(OpBuilder &b, Location loc, Value a, Value rhs, Value c,
   Value sum = b.create<tosa::AddOp>(loc, matrix, mul(betaT, c), scaled);
   Value zero = b.create<tosa::ConstOp>(
       loc, scalar, DenseElementsAttr::get(scalar, b.getF32FloatAttr(0)));
-  // An ordered equality: a NaN beta reads C, as in the measured engine
-  // (`hasC = beta UNE 0`).
-  Value guard = hasC ? b.create<tensor::FromElementsOp>(loc, scalar, hasC) : betaT;
-  Value noC = b.create<tosa::EqualOp>(loc, flag, guard, zero);
+  Value hasCT = b.create<tensor::FromElementsOp>(loc, scalar, hasC);
+  Value noC = b.create<tosa::EqualOp>(loc, flag, hasCT, zero);
   return b.create<tosa::SelectOp>(loc, matrix, noC, scaled, sum);
 }
 
 namespace {
 constexpr llvm::StringLiteral kName = "forward_kernel";
 
-/// GEMM's tile: (A: ?x?, B: ?x?, C: ?x?, M, K, N, alpha, beta) -> D: ?x?,
-/// D = alpha * A.B + beta * C, as tosa ops, through tosa.matmul's batch of 1.
-/// beta == 0 gives alpha * A.B whatever C holds (a NaN or nothing): the
-/// accelerator then doesn't read C (sodap.read_unless_zero, D2). The shapes
-/// reach the body only through M, K and N.
-func::FuncOp buildGemm(OpBuilder &b, Location loc, bool sourceSemantics) {
+/// GEMM's tile: (A: ?x?, B: ?x?, C: ?x?, M, K, N, alpha, beta, hasC) -> D:
+/// ?x?, D = alpha * A.B + beta * C, as tosa ops, through tosa.matmul's batch
+/// of 1. hasC == 0 gives alpha * A.B whatever C holds (a NaN or nothing): the
+/// accelerator then doesn't read C (sodap.read_unless_zero). The shapes reach
+/// the body only through M, K and N.
+func::FuncOp buildGemm(OpBuilder &b, Location loc) {
   MLIRContext *ctx = b.getContext();
   Type f32 = b.getF32Type();
   int64_t dyn = ShapedType::kDynamic;
   auto matrix = RankedTensorType::get({dyn, dyn}, f32);
   auto batch = RankedTensorType::get({1, dyn, dyn}, f32);
   Type index = b.getIndexType();
-  SmallVector<Type> inputs{matrix, matrix, matrix, index, index, index, f32, f32};
-  if (sourceSemantics) inputs.push_back(f32);
+  SmallVector<Type> inputs{matrix, matrix, matrix, index, index, index, f32, f32, f32};
   auto fn = b.create<func::FuncOp>(loc, kName, FunctionType::get(ctx, inputs, matrix));
   enum { A, B, C, M, K, N, Alpha, Beta, HasC };
-  if (sourceSemantics) {
-    fn->setAttr("sodap.descriptor_version", b.getI64IntegerAttr(GEMM_SOURCE_VERSION));
-    fn.setArgAttr(HasC, "sodap.descriptor_field", b.getI64IntegerAttr(GEMM_FIELD_HAS_C));
-  }
+  fn->setAttr("sodap.descriptor_version", b.getI64IntegerAttr(GEMM_SOURCE_VERSION));
   // The descriptor's fields (ReusableGemmABI.h), argument by argument. C and
   // D are one matrix: the accelerator reads C and writes D in its place.
   int64_t fields[] = {GEMM_FIELD_A, GEMM_FIELD_B,     GEMM_FIELD_C,
                       GEMM_FIELD_M, GEMM_FIELD_K,     GEMM_FIELD_N,
-                      GEMM_FIELD_ALPHA, GEMM_FIELD_BETA};
+                      GEMM_FIELD_ALPHA, GEMM_FIELD_BETA, GEMM_FIELD_HAS_C};
   for (auto [i, field] : llvm::enumerate(fields))
     fn.setArgAttr(i, "sodap.descriptor_field", b.getI64IntegerAttr(field));
   fn.setResultAttr(0, "sodap.descriptor_field",
@@ -96,8 +90,8 @@ func::FuncOp buildGemm(OpBuilder &b, Location loc, bool sourceSemantics) {
   fn.setArgAttr(B, "sodap.dims", b.getDenseI64ArrayAttr({K, N}));
   fn.setArgAttr(C, "sodap.dims", b.getDenseI64ArrayAttr({M, N}));
   fn.setResultAttr(0, "sodap.dims", b.getDenseI64ArrayAttr({M, N}));
-  // C is read only when beta isn't 0 (sodap-dataflow-guard-reads).
-  fn.setArgAttr(C, "sodap.read_unless_zero", b.getI64IntegerAttr(sourceSemantics ? HasC : Beta));
+  // C is read only when hasC isn't 0 (sodap-dataflow-guard-reads).
+  fn.setArgAttr(C, "sodap.read_unless_zero", b.getI64IntegerAttr(HasC));
 
   Block *body = fn.addEntryBlock();
   OpBuilder::InsertionGuard guard(b);
@@ -111,16 +105,16 @@ func::FuncOp buildGemm(OpBuilder &b, Location loc, bool sourceSemantics) {
   };
   Value d = buildGemmBody(b, loc, expand(arg(A), arg(M), arg(K)),
                           expand(arg(B), arg(K), arg(N)), arg(C), arg(Alpha),
-                          arg(Beta), sourceSemantics ? arg(HasC) : Value());
+                          arg(Beta), arg(HasC));
   b.create<func::ReturnOp>(loc, d);
   return fn;
 }
 
 /// A GEMM launch's dimensions, M, K and N, from its static operand types.
 FailureOr<SmallVector<int64_t>> gemmDims(dataflow::LaunchOp launch) {
-  if ((launch.getInputs().size() != 5 && launch.getInputs().size() != 6) || launch.getNumResults() != 1)
-    return launch.emitOpError("expected a gemm launch: A, B, C, alpha, beta "
-                              "and one result");
+  if (launch.getInputs().size() != 6 || launch.getNumResults() != 1)
+    return launch.emitOpError("expected a gemm launch: A, B, C, alpha, beta, "
+                              "hasC and one result");
   auto a = dyn_cast<RankedTensorType>(launch.getInputs()[0].getType());
   auto b = dyn_cast<RankedTensorType>(launch.getInputs()[1].getType());
   if (!a || !b || a.getRank() != 2 || b.getRank() != 2 ||
@@ -133,7 +127,7 @@ FailureOr<SmallVector<int64_t>> gemmDims(dataflow::LaunchOp launch) {
     return launch.emitOpError("expected C and D MxN");
   for (Value s : launch.getInputs().drop_front(3))
     if (!s.getType().isF32())
-      return launch.emitOpError("expected alpha and beta f32");
+      return launch.emitOpError("expected alpha, beta and hasC f32");
   return SmallVector<int64_t>{a.getDimSize(0), a.getDimSize(1),
                               b.getDimSize(1)};
 }
@@ -157,13 +151,8 @@ struct JoinMultipleTiles
       return signalPassFailure();
     }
     SmallVector<ModuleOp> &tiles = groups.front().second;
-    bool sourceSemantics = tiles.front()->hasAttr("sodap.source_semantics");
     DenseSet<Attribute> names;
     for (ModuleOp tile : tiles) {
-      if (tile->hasAttr("sodap.source_semantics") != sourceSemantics) {
-        tile.emitError("cannot join operators with different FP semantics");
-        return signalPassFailure();
-      }
       names.insert(tile.getSymNameAttr());
       int matmuls = 0;
       tile.walk([&](Operation *op) {
@@ -183,9 +172,8 @@ struct JoinMultipleTiles
     joined->setAttr("sodap.tile", b.getI64IntegerAttr(0));
     joined->setAttr("sodap.tile_dir", b.getStringAttr(("tiles/" + kName).str()));
     joined->setAttr("sodap.operator", b.getStringAttr("gemm"));
-    if (sourceSemantics) joined->setAttr("sodap.source_semantics", b.getUnitAttr());
     b.setInsertionPointToStart(joined.getBody());
-    buildGemm(b, loc, sourceSemantics);
+    buildGemm(b, loc);
 
     SmallVector<dataflow::LaunchOp> launches;
     module.walk([&](dataflow::LaunchOp l) {
@@ -201,7 +189,7 @@ struct JoinMultipleTiles
         return signalPassFailure();
       invocations.push_back(b.getDenseI64ArrayAttr(*dims));
       b.setInsertionPoint(launch);
-      // (A, B, C, alpha, beta) -> (A, B, C, M, K, N, alpha, beta).
+      // (A, B, C, alpha, beta, hasC) -> (A, B, C, M, K, N, alpha, beta, hasC).
       SmallVector<Value> operands(launch.getInputs().take_front(3));
       for (int64_t d : *dims)
         operands.push_back(b.create<arith::ConstantIndexOp>(launch.getLoc(), d));

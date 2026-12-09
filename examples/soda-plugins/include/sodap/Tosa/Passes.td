@@ -43,31 +43,6 @@ def TosaSinkTransposes : Pass<"sodap-tosa-sink-transposes"> {
   let dependentDialects = ["::mlir::tosa::TosaDialect"];
 }
 
-def TosaHoistTransposes
-    : Pass<"sodap-tosa-hoist-transposes", "::mlir::ModuleOp"> {
-  let summary = "Move the transposes at the boundary of private functions "
-                "into their callers";
-  let description = [{
-    For each private function only called by `func.call`, so that it takes
-    and returns data in the layout it computes in:
-
-    - an argument read only by `tosa.transpose`s with one constant
-      permutation takes the transposed type instead, and every caller
-      transposes the operand;
-    - a result returned straight from a `tosa.transpose` is returned before
-      it, and every caller transposes the result.
-
-    In the caller, the inverse transposes between two calls then meet and
-    `canonicalize` cancels them, and the transposes of constant weights fold
-    (`tosa-layerwise-constant-fold`). For `compile_modular.py`'s blocks
-    (weights as arguments, `@main` calling them), each block then works in
-    NHWC, with weights in TOSA's layout, and transposes nothing. Run
-    `sodap-tosa-sink-transposes` first, so a transpose ahead of the last
-    elementwise ops reaches the `return`.
-  }];
-  let dependentDialects = ["::mlir::tosa::TosaDialect"];
-}
-
 def TosaRaiseTransposes : Pass<"sodap-tosa-raise-transposes"> {
   let summary = "Move tosa.transpose above elementwise ops with constant "
                 "operands, toward the arguments";
@@ -127,8 +102,6 @@ def TosaOutlineKernel : Pass<"sodap-tosa-outline-kernel", "::mlir::ModuleOp"> {
 
 def TosaOutlineOperators : Pass<"sodap-tosa-outline-operators", "::mlir::ModuleOp"> {
   let summary = "Move each GEMM into a tile module of its own";
-  let options = [Option<"sourceSemantics", "source-semantics", "bool", "false",
-      "Distinguish absent C from explicit beta*C, preserving NaN behavior (descriptor v3)">];
   let description = [{
     The per-operator alternative to `sodap-tosa-outline-kernel`. Each
     `tosa.matmul`, in program order, with the ops around it that make a GEMM,
@@ -141,11 +114,12 @@ def TosaOutlineOperators : Pass<"sodap-tosa-outline-operators", "::mlir::ModuleO
 
     becomes the only computation of `module @gemm_<i> attributes {sodap.tile
     = i, sodap.tile_dir = "tiles/gemm_<i>", sodap.operator = "gemm"}` holding
-    `@gemm_<i>(A, B, C, alpha, beta) -> D`, and is replaced by a
+    `@gemm_<i>(A, B, C, alpha, beta, hasC) -> D`, and is replaced by a
     `dataflow.launch` of it. A missing alpha is 1; a missing beta is 1 with C,
-    0 without, and then C is a `tensor.empty`. The GEMM grows only through
-    values with one use: an intermediate another op reads is the GEMM's
-    result. GEMMs with the same types launch the same tile. Everything else
+    0 without, and then C is a `tensor.empty`. hasC is 1 with C, 0 without:
+    the GEMM reads C when hasC isn't 0, whatever beta is (descriptor v3).
+    The GEMM grows only through values with one use: an intermediate another
+    op reads is the GEMM's result. GEMMs with the same types launch the same tile. Everything else
     (transposes, other elementwise ops) stays in its function, the host, run
     by the CPU.
   }];
@@ -171,10 +145,10 @@ def JoinMultipleTiles : Pass<"sodap-join-multiple-tiles", "::mlir::ModuleOp"> {
     (`ReusableGemmABI.h`), and the module `sodap.invocations`, the dimensions
     of every launch, for the tile sizes' cost model.
 
-    Only `gemm` today: `(A: MxK, B: KxN, C: MxN, M, K, N, alpha, beta) -> D:
-    MxN`, `D = alpha * A.B + beta * C`. C and D share the descriptor's C: the
-    accelerator writes D over C. C has `sodap.read_unless_zero` = beta's
-    argument (`sodap-dataflow-guard-reads`).
+    Only `gemm` today: `(A: MxK, B: KxN, C: MxN, M, K, N, alpha, beta, hasC)
+    -> D: MxN`, `D = alpha * A.B + beta * C`. C and D share the descriptor's
+    C: the accelerator writes D over C. C has `sodap.read_unless_zero` =
+    hasC's argument (`sodap-dataflow-guard-reads`).
   }];
   let dependentDialects = [
     "::mlir::arith::ArithDialect",
@@ -219,8 +193,7 @@ def TosaOutlineAdditions : Pass<"sodap-tosa-outline-additions", "::mlir::ModuleO
 
 def TosaOutlineConvolutions : Pass<"sodap-tosa-outline-convolutions", "::mlir::ModuleOp"> {
   let summary = "Represent direct convolution as a structured contraction over a DMA window view";
-  let options = [Option<"lanes", "lanes", "unsigned", "64", "Convolution MAC budget">,
-    Option<"plmBytes", "plm-bytes", "uint64_t", "327680", "Total local storage budget">];
+  let options = [Option<"lanes", "lanes", "unsigned", "64", "Convolution MAC budget">];
   let dependentDialects = ["::mlir::arith::ArithDialect", "::mlir::tensor::TensorDialect",
     "::mlir::func::FuncDialect", "::mlir::linalg::LinalgDialect"];
 }

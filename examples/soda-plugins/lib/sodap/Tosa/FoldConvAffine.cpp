@@ -94,9 +94,6 @@ struct Fold : RewritePattern {
     Value biasValue=rewriter.create<tosa::ConstOp>(op->getLoc(),bias.getType(),DenseElementsAttr::get(bias.getType(),bs));
     auto *replacement=rewriter.clone(*conv);
     replacement->setOperand(1,w);replacement->setOperand(2,biasValue);
-    int64_t count=1;
-    if(auto old=conv->getAttrOfType<IntegerAttr>("sodap.folded_channel_affine"))count+=old.getInt();
-    replacement->setAttr("sodap.folded_channel_affine",rewriter.getI64IntegerAttr(count));
     rewriter.replaceOp(op,replacement->getResults());
     return success();
   }

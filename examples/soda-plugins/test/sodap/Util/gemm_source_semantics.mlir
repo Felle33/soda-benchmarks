@@ -1,6 +1,5 @@
-// RUN: mlir-opt %s --load-pass-plugin=%sodap_libs/SODATosaPlugin%shlibext --pass-pipeline="builtin.module(sodap-tosa-outline-operators{source-semantics=true},sodap-join-multiple-tiles,func.func(canonicalize))" | FileCheck %s
+// RUN: mlir-opt %s --load-pass-plugin=%sodap_libs/SODATosaPlugin%shlibext --pass-pipeline="builtin.module(sodap-tosa-outline-operators,sodap-join-multiple-tiles,func.func(canonicalize))" | FileCheck %s
 // C presence is a separate descriptor scalar, not a comparison of beta to 0.
-// CHECK: sodap.source_semantics
 // CHECK: sodap.read_unless_zero = 8
 // CHECK: sodap.descriptor_field = 14
 // CHECK: sodap.descriptor_version = 3

@@ -3,7 +3,9 @@
 // Python graph representation. Hardware lowering consumes source.mlir; runtime
 // calls below implement the execution ABI, not accelerator microarchitecture.
 #include "sodap/Tosa/Passes.h"
+#include "sodap/Tosa/Conv.h"
 #include "sodap/Tosa/Gemm.h"
+#include "sodap/ExecutionEngine/ReusableGemmABI.h"
 #include "sodap/ExecutionEngine/ReusableOperatorABI.h"
 #include "mlir/IR/Matchers.h"
 #include "llvm/ADT/DenseMap.h"
@@ -19,21 +21,8 @@
 
 namespace mlir::sodap {
 #define GEN_PASS_DEF_TOSAGRAPHHOST
-#define GEN_PASS_DEF_TOSAEXTRACTHARDWARE
 #include "sodap/Tosa/Passes.h.inc"
 namespace {
-struct ExtractHardware : impl::TosaExtractHardwareBase<ExtractHardware> {
-  void runOnOperation() override {
-    auto module=getOperation();
-    auto hardware=[](Operation &op) {return isa<ModuleOp>(op) && op.hasAttr("sodap.tile");};
-    if(!llvm::any_of(*module.getBody(),hardware)) {
-      module.emitError("no source-outlined hardware modules to extract");
-      return signalPassFailure();
-    }
-    for(auto &op:llvm::make_early_inc_range(*module.getBody()))
-      if(!hardware(op))op.erase();
-  }
-};
 struct Buffer {
   int64_t offset = 0, bytes = 0, elements = 0, columns = 0;
   int64_t parameter = -1;
@@ -56,7 +45,6 @@ bool relu(Operation *op) {
 }
 StringRef family(Operation *op) {
   if (isa<tosa::Conv2DOp>(op)) return "conv";
-  if (isa<tosa::MatMulOp>(op)) return "gemm";
   if (isa<tosa::AddOp>(op)) return "add";
   return "";
 }
@@ -90,6 +78,16 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
   Operation *binding(Operation *op) {
     auto it=gemms.find(op);
     return it==gemms.end()?op:it->second.matmul.getOperation();
+  }
+  // The implementation and the physical instance an accelerator operation of
+  // `family` runs on: the family's defaults, unless the operation names them.
+  std::pair<std::string,unsigned> engineOf(Operation *op,StringRef family) {
+    auto *bound=binding(op);
+    std::string name=family.str()+"_default";
+    if(auto attr=bound->getAttrOfType<StringAttr>("sodap.implementation"))name=attr.getValue().str();
+    unsigned instance=family=="conv"?convInstance:family=="gemm"?gemmInstance:addInstance;
+    if(auto attr=bound->getAttrOfType<IntegerAttr>("sodap.instance"))instance=attr.getInt();
+    return {name,instance};
   }
   SmallVector<Value> operands(Operation *op) {
     auto it=gemms.find(op);
@@ -206,29 +204,13 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
     SmallVector<int64_t> args;
     std::string kind;
     if (isa<tosa::Conv2DOp>(op)) {
-      auto w = shape(op->getOperand(1)), bias = shape(op->getOperand(2));
+      if (failed(verifyConv(cast<tosa::Conv2DOp>(op)))) return failure();
+      auto w = shape(op->getOperand(1));
       auto pad = ints(op,"pad"), stride = ints(op,"stride"), dilation = ints(op,"dilation");
-      if (in.size()!=4 || w.size()!=4 || out.size()!=4 || pad.size()!=4 || stride.size()!=2 || dilation.size()!=2 ||
-          llvm::any_of(pad, [](int64_t v){return v<0;}) ||
-          llvm::any_of(stride, [](int64_t v){return v<=0;}) ||
-          llvm::any_of(dilation, [](int64_t v){return v<=0;}) ||
-          bias != SmallVector<int64_t>{w[0]} || in[0]!=out[0] || in[3]!=w[3] || out[3]!=w[0])
-        return op->emitError("unsupported direct convolution contract");
-      for (unsigned d=0;d<2;++d) {
-        int64_t span = in[d+1]+pad[2*d]+pad[2*d+1]-(w[d+1]-1)*dilation[d]-1;
-        if (span<0 || out[d+1]!=span/stride[d]+1)
-          return op->emitError("convolution output shape disagrees with geometry");
-      }
       kind="conv_matrix";
       args={a,buffer(op->getOperand(1)).offset,buffer(op->getOperand(2)).offset,c,
         in[0],in[1],in[2],in[3],w[0],w[1],w[2],out[1],out[2],
         stride[0],stride[1],pad[0],pad[2],dilation[0],dilation[1],activations.lookup(op)};
-    } else if (isa<tosa::MatMulOp>(op)) {
-      auto rhs=shape(op->getOperand(1));
-      if (in.size()!=3 || rhs.size()!=3 || in[0]!=1 || rhs[0]!=1 || in[2]!=rhs[1] ||
-          out!=SmallVector<int64_t>{1,in[1],rhs[2]})
-        return op->emitError("reusable GEMM currently requires batch one");
-      kind="gemm_source"; args={a,buffer(op->getOperand(1)).offset,c,in[1],rhs[2],in[2]};
     } else if (isa<tosa::AddOp>(op)) {
       if (in != out || shape(op->getOperand(1))!=out) {
         auto diag=op->emitError("addition offload requires equal shapes; normalize broadcasting first");
@@ -353,16 +335,9 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
     DenseSet<Operation *> claimed;
     for(auto *op:operations)if(auto matmul=dyn_cast<tosa::MatMulOp>(op)) {
       Gemm g=matchGemm(matmul);
-      if(g.c) {
-        auto out=cast<RankedTensorType>(g.ops.back()->getResult(0).getType());
-        auto c=cast<RankedTensorType>(g.c.getType());
-        auto m=shape(matmul.getResult());
-        bool exact=c.getShape()==out.getShape();
-        bool vectorBias=m.size()==3 && m[0]==1 && m[1]==1 && c.getNumElements()==m[2];
-        if(!exact && !vectorBias) {
-          // Preserve the separate add and its existing broadcast diagnostic.
-          g.ops.pop_back();g.c={};g.beta={};g.betaMul=nullptr;
-        }
+      // A C the addition broadcasts stays a separate add, with its diagnostic.
+      if(g.c && shape(g.c)!=shape(g.ops.back()->getResult(0))) {
+        g.ops.pop_back();g.c={};g.beta={};g.betaMul=nullptr;
       }
       // Two products that meet in one addition, (A.B) + (C.D), both match it. The first in program order
       // keeps the addition; a later one ends before the first operation that is already part of another
@@ -455,8 +430,7 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
       auto kind=operatorFamily(op);
       auto *bound=binding(op);
       if(!kind.empty()) {
-        std::string name=kind.str()+"_default";
-        if(auto attr=bound->getAttrOfType<StringAttr>("sodap.implementation"))name=attr.getValue().str();
+        auto [name,instance]=engineOf(op,kind);
         if(name.empty() || name.size()>64 || (!std::isalpha(name[0]) && name[0]!='_') ||
            llvm::any_of(name,[](unsigned char c){return !std::isalnum(c) && c!='_';})) {
           op->emitError("implementation must be a safe symbol name");return signalPassFailure();
@@ -471,8 +445,6 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
         if(it->second.family!=kind || it->second.lanes!=lanes) {
           op->emitError("incompatible contracts/resources assigned to one implementation");return signalPassFailure();
         }
-        unsigned instance=kind=="conv"?convInstance:kind=="gemm"?gemmInstance:addInstance;
-        if(auto attr=bound->getAttrOfType<IntegerAttr>("sodap.instance"))instance=attr.getInt();
         for(auto &[other,e]:engines)
           if(other!=name && e.family==kind && llvm::is_contained(e.instances,instance)) {
             op->emitError("different implementations assigned to the same physical device");return signalPassFailure();
@@ -553,11 +525,7 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
       }
       auto &entry=calls[i]; Buffer out=buffer(op->getResult(0)); reg(ctx,out);
       auto f=operatorFamily(op); bool hw=!f.empty();
-      auto *bound=binding(op);
-      unsigned instance=f=="conv"?convInstance:f=="gemm"?gemmInstance:addInstance;
-      if(auto attr=bound->getAttrOfType<IntegerAttr>("sodap.instance"))instance=attr.getInt();
-      std::string implementation=f.str()+"_default";
-      if(auto attr=bound->getAttrOfType<StringAttr>("sodap.implementation"))implementation=attr.getValue().str();
+      auto [implementation,instance]=engineOf(op,f);
       if(hw)invoke("esp_op_select_device",ctx,{f=="conv"?0:f=="add"?1:2,instance});
       auto g=gemms.find(op);
       if(g!=gemms.end() && g->second.c && !consumeC.contains(op) && !prepareC.contains(op))copyC(op);
@@ -585,7 +553,8 @@ struct GraphHost : impl::TosaGraphHostBase<GraphHost> {
       for(auto v:operands(op)) ids.push_back(buffer(v).id);
       llvm::json::Object record{{"index",int64_t(records.size())},{"operator",hw?f.str():entry.first},
         {"execution",hw?"accelerator":"cpu"},{"runtime",entry.first},{"instance",hw?int64_t(instance):-1},
-        {"descriptor_version",hw?(f=="conv"?CONV_MATRIX_VERSION:3):0},{"implementation",hw?implementation:""},{"arguments",jsonInts(entry.second)},
+        {"descriptor_version",!hw?0:f=="conv"?int64_t(CONV_MATRIX_VERSION):
+          f=="add"?int64_t(OP_PACKED_VERSION):int64_t(GEMM_SOURCE_VERSION)},{"implementation",hw?implementation:""},{"arguments",jsonInts(entry.second)},
         {"inputs",std::move(ids)},{"output",out.id},{"shape",jsonInts(shape(op->getResult(0)))},
         {"relu",activations.lookup(op)}};
       if(g!=gemms.end()) {

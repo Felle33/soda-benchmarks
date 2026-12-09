@@ -6,8 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// sodap-tosa-sink-transposes and sodap-tosa-hoist-transposes: a model from
-// PyTorch in TOSA's layouts (NHWC), with no transposes inside its blocks.
+// sodap-tosa-sink-transposes: a model from PyTorch in TOSA's layouts (NHWC).
 // sodap-tosa-raise-transposes, sodap-tosa-fold-constant-transposes and
 // sodap-tosa-outline-kernel: one kernel split into a tile and a host that
 // transposes its arguments and results.
@@ -26,7 +25,6 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
-#include "mlir/IR/SymbolTable.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "llvm/ADT/SetVector.h"
 
@@ -34,7 +32,6 @@
 
 namespace mlir::sodap {
 #define GEN_PASS_DEF_TOSASINKTRANSPOSES
-#define GEN_PASS_DEF_TOSAHOISTTRANSPOSES
 #define GEN_PASS_DEF_TOSARAISETRANSPOSES
 #define GEN_PASS_DEF_TOSAFOLDCONSTANTTRANSPOSES
 #define GEN_PASS_DEF_TOSAOUTLINEKERNEL
@@ -174,107 +171,6 @@ struct TosaSinkTransposes : impl::TosaSinkTransposesBase<TosaSinkTransposes> {
     if (failed(
             applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
       signalPassFailure();
-  }
-};
-
-struct TosaHoistTransposes
-    : impl::TosaHoistTransposesBase<TosaHoistTransposes> {
-  void runOnOperation() final {
-    ModuleOp module = getOperation();
-    for (auto func : llvm::to_vector(module.getOps<func::FuncOp>())) {
-      if (!func.isPrivate() || func.isExternal())
-        continue;
-      std::optional<SymbolTable::UseRange> uses =
-          SymbolTable::getSymbolUses(func, module);
-      if (!uses || llvm::any_of(*uses, [](const SymbolTable::SymbolUse &use) {
-            return !isa<func::CallOp>(use.getUser());
-          }))
-        continue;
-
-      // Arguments read by transposes with one permutation. Other readers get
-      // the inverse transpose, in the function: a residual add then reads two
-      // values transposed alike, which sodap-tosa-sink-transposes moves on.
-      // ponytail: hoists on any transposed read; weigh the reads if a block
-      // gets more transposes than it loses.
-      SmallVector<std::optional<SmallVector<int64_t>>> argPerms;
-      for (BlockArgument arg : func.getArguments()) {
-        std::optional<SmallVector<int64_t>> perms;
-        bool hoist = true;
-        for (Operation *user : arg.getUsers()) {
-          auto transpose = dyn_cast<tosa::TransposeOp>(user);
-          if (!transpose || transpose.getInput1() != arg)
-            continue;
-          std::optional<SmallVector<int64_t>> these = permsOf(transpose);
-          if (!these || (perms && *perms != *these))
-            hoist = false;
-          else
-            perms = these;
-        }
-        argPerms.push_back(hoist ? perms : std::nullopt);
-      }
-      // Results returned straight from a transpose.
-      auto ret = cast<func::ReturnOp>(func.getBody().back().getTerminator());
-      SmallVector<std::optional<SmallVector<int64_t>>> resultPerms;
-      for (Value result : ret.getOperands()) {
-        auto transpose = result.getDefiningOp<tosa::TransposeOp>();
-        resultPerms.push_back(transpose ? permsOf(transpose) : std::nullopt);
-      }
-      if (llvm::none_of(argPerms, [](auto &p) { return p.has_value(); }) &&
-          llvm::none_of(resultPerms, [](auto &p) { return p.has_value(); }))
-        continue;
-
-      // The function.
-      OpBuilder builder(func.getContext());
-      for (auto [arg, perms] : llvm::zip_equal(func.getArguments(), argPerms)) {
-        if (!perms)
-          continue;
-        Type original = arg.getType();
-        arg.setType(permuted(cast<RankedTensorType>(original), *perms));
-        builder.setInsertionPointToStart(&func.front());
-        SmallVector<OpOperand *> argUses;
-        for (OpOperand &use : arg.getUses())
-          argUses.push_back(&use);
-        Value back;
-        for (OpOperand *use : argUses) {
-          auto read = dyn_cast<tosa::TransposeOp>(use->getOwner());
-          if (read && read.getInput1() == arg) {
-            read.getResult().replaceAllUsesWith(arg);
-            read.erase();
-            continue;
-          }
-          if (!back)
-            back = transpose(builder, func.getLoc(), arg, inverse(*perms));
-          use->set(back);
-        }
-      }
-      for (auto [operand, perms] :
-           llvm::zip_equal(ret->getOpOperands(), resultPerms))
-        if (perms)
-          operand.set(
-              operand.get().getDefiningOp<tosa::TransposeOp>().getInput1());
-      func.setType(builder.getFunctionType(func.front().getArgumentTypes(),
-                                           ret.getOperandTypes()));
-
-      // The callers.
-      for (const SymbolTable::SymbolUse &use : *uses) {
-        auto call = cast<func::CallOp>(use.getUser());
-        builder.setInsertionPoint(call);
-        SmallVector<Value> operands;
-        for (auto [operand, perms] :
-             llvm::zip_equal(call.getOperands(), argPerms))
-          operands.push_back(
-              perms ? transpose(builder, call.getLoc(), operand, *perms)
-                    : operand);
-        auto hoisted =
-            builder.create<func::CallOp>(call.getLoc(), func, operands);
-        for (auto [old, result, perms] : llvm::zip_equal(
-                 call.getResults(), hoisted.getResults(), resultPerms))
-          old.replaceAllUsesWith(
-              perms ? transpose(builder, call.getLoc(), result, *perms)
-                    : result);
-        call.erase();
-      }
-    }
   }
 };
 
@@ -526,14 +422,6 @@ struct TosaOutlineKernel : impl::TosaOutlineKernelBase<TosaOutlineKernel> {
   }
 };
 
-/// `type` without a leading dimension of 1.
-static Type squeezed(Type type) {
-  auto t = cast<RankedTensorType>(type);
-  if (t.getRank() < 2 || t.getDimSize(0) != 1)
-    return type;
-  return RankedTensorType::get(t.getShape().drop_front(), t.getElementType());
-}
-
 /// `v` as `type`, through a tosa.reshape if they differ.
 static Value reshape(OpBuilder &b, Location loc, Value v, Type type) {
   if (v.getType() == type)
@@ -548,7 +436,6 @@ static Value reshape(OpBuilder &b, Location loc, Value v, Type type) {
 /// several invocations.
 struct TosaOutlineOperators
     : impl::TosaOutlineOperatorsBase<TosaOutlineOperators> {
-  using Base::Base;
   void runOnOperation() final {
     ModuleOp module = getOperation();
     MLIRContext *ctx = module.getContext();
@@ -567,15 +454,14 @@ struct TosaOutlineOperators
       // The tile's interface drops tosa.matmul's batch dimension of 1, as
       // torch-mlir's reshapes do: in the tile they fold into the matmul, on
       // the host they meet the model's reshapes and cancel (canonicalize).
-      Type aType = squeezed(op.getA().getType()),
-           bType = squeezed(op.getB().getType());
-      auto dType = cast<RankedTensorType>(squeezed(op.getType()));
+      Type aType = squeezeGemmBatch(op.getA().getType()),
+           bType = squeezeGemmBatch(op.getB().getType());
+      auto dType = cast<RankedTensorType>(squeezeGemmBatch(op.getType()));
       if (dType.getRank() != 2) {
         op.emitError("expected a matmul with a batch of 1");
         return signalPassFailure();
       }
-      SmallVector<Type> inputTypes{aType, bType, dType, f32, f32};
-      if (sourceSemantics) inputTypes.push_back(f32);
+      SmallVector<Type> inputTypes{aType, bType, dType, f32, f32, f32};
       auto signature = FunctionType::get(ctx, inputTypes, dType);
       auto [it, isNew] = tiles.try_emplace(
           signature, ("gemm_" + Twine(tiles.size())).str());
@@ -586,7 +472,6 @@ struct TosaOutlineOperators
         tile->setAttr("sodap.tile", builder.getI64IntegerAttr(tiles.size() - 1));
         tile->setAttr("sodap.tile_dir", builder.getStringAttr("tiles/" + name));
         tile->setAttr("sodap.operator", builder.getStringAttr("gemm"));
-        if (sourceSemantics) tile->setAttr("sodap.source_semantics", builder.getUnitAttr());
         builder.setInsertionPointToStart(tile.getBody());
         auto fn = builder.create<func::FuncOp>(loc, name, signature);
         Block *body = fn.addEntryBlock();
@@ -595,7 +480,7 @@ struct TosaOutlineOperators
         Value d = buildGemmBody(
             builder, loc, reshape(builder, loc, arg(0), op.getA().getType()),
             reshape(builder, loc, arg(1), op.getB().getType()), arg(2), arg(3),
-            arg(4), sourceSemantics ? arg(5) : Value());
+            arg(4), arg(5));
         builder.create<func::ReturnOp>(loc, d);
       }
 
@@ -620,8 +505,9 @@ struct TosaOutlineOperators
           reshape(builder, loc, op.getB(), bType), c,
           scalar(g.alpha, 1.0f),
           // C without a mul is beta = 1; no C, beta = 0.
-          scalar(g.beta, g.c ? 1.0f : 0.0f)};
-      if (sourceSemantics) inputs.push_back(scalar({}, g.c ? 1.0f : 0.0f));
+          scalar(g.beta, g.c ? 1.0f : 0.0f),
+          // hasC.
+          scalar({}, g.c ? 1.0f : 0.0f)};
       auto launch = builder.create<dataflow::LaunchOp>(
           loc, TypeRange{dType},
           SymbolRefAttr::get(ctx, name, {FlatSymbolRefAttr::get(ctx, name)}),

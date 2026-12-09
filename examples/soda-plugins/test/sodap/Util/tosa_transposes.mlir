@@ -1,5 +1,4 @@
 // RUN: mlir-opt %s --split-input-file --load-pass-plugin=%sodap_libs/SODATosaPlugin%shlibext --pass-pipeline="builtin.module(func.func(sodap-tosa-sink-transposes))" | FileCheck %s --check-prefix=SINK
-// RUN: mlir-opt %s --split-input-file --load-pass-plugin=%sodap_libs/SODATosaPlugin%shlibext --pass-pipeline="builtin.module(func.func(sodap-tosa-sink-transposes),sodap-tosa-hoist-transposes,func.func(sodap-tosa-sink-transposes),sodap-tosa-hoist-transposes,canonicalize)" | FileCheck %s --check-prefix=HOIST
 
 // conv -> to NCHW -> ReLU -> to NHWC: the transpose goes below the clamp and
 // cancels with the next one.
@@ -85,70 +84,4 @@ func.func @self_inverse(%x: tensor<2x3xf32>) -> tensor<3x2xf32> {
   %a = tosa.transpose %x, %p : (tensor<2x3xf32>, tensor<2xi32>) -> tensor<3x2xf32>
   %s = tosa.add %a, %k : (tensor<3x2xf32>, tensor<3x2xf32>) -> tensor<3x2xf32>
   return %s : tensor<3x2xf32>
-}
-
-// -----
-
-// Two blocks in the style of compile_modular.py: each transposes its input
-// and weight in and its result out. Hoisted, each block works in NHWC and
-// transposes nothing; in @main the pair between the blocks cancels, and
-// only the model's input and output stay transposed.
-// HOIST-LABEL: func.func private @block(%arg0: tensor<1x8x8x2xf32>, %arg1: tensor<2x3x3x2xf32>, %arg2: tensor<2xf32>) -> tensor<1x8x8x2xf32>
-// HOIST-NOT: tosa.transpose
-// HOIST: tosa.conv2d %arg0, %arg1, %arg2
-// HOIST: tosa.clamp
-// HOIST-NOT: tosa.transpose
-// HOIST: return
-// HOIST-LABEL: func.func @main
-// HOIST: tosa.transpose %arg0
-// HOIST: tosa.transpose %arg1
-// HOIST: %[[B1:.*]] = call @block
-// HOIST-NOT: tosa.transpose %[[B1]]
-// HOIST: %[[B2:.*]] = call @block(%[[B1]]
-// HOIST: tosa.transpose %[[B2]]
-func.func private @block(%x: tensor<1x2x8x8xf32>, %w: tensor<2x2x3x3xf32>, %b: tensor<2xf32>) -> tensor<1x2x8x8xf32> {
-  %to_nhwc = "tosa.const"() <{value = dense<[0, 2, 3, 1]> : tensor<4xi32>}> : () -> tensor<4xi32>
-  %to_nchw = "tosa.const"() <{value = dense<[0, 3, 1, 2]> : tensor<4xi32>}> : () -> tensor<4xi32>
-  %xt = tosa.transpose %x, %to_nhwc : (tensor<1x2x8x8xf32>, tensor<4xi32>) -> tensor<1x8x8x2xf32>
-  %wt = tosa.transpose %w, %to_nhwc : (tensor<2x2x3x3xf32>, tensor<4xi32>) -> tensor<2x3x3x2xf32>
-  %c = tosa.conv2d %xt, %wt, %b {dilation = array<i64: 1, 1>, pad = array<i64: 1, 1, 1, 1>, stride = array<i64: 1, 1>} : (tensor<1x8x8x2xf32>, tensor<2x3x3x2xf32>, tensor<2xf32>) -> tensor<1x8x8x2xf32>
-  %ct = tosa.transpose %c, %to_nchw : (tensor<1x8x8x2xf32>, tensor<4xi32>) -> tensor<1x2x8x8xf32>
-  %r = tosa.clamp %ct {max_fp = 3.40282347E+38 : f32, max_int = 2147483647 : i64, min_fp = 0.000000e+00 : f32, min_int = 0 : i64} : (tensor<1x2x8x8xf32>) -> tensor<1x2x8x8xf32>
-  return %r : tensor<1x2x8x8xf32>
-}
-
-func.func @main(%x: tensor<1x2x8x8xf32>, %w: tensor<2x2x3x3xf32>, %b: tensor<2xf32>) -> tensor<1x2x8x8xf32> {
-  %0 = call @block(%x, %w, %b) : (tensor<1x2x8x8xf32>, tensor<2x2x3x3xf32>, tensor<2xf32>) -> tensor<1x2x8x8xf32>
-  %1 = call @block(%0, %w, %b) : (tensor<1x2x8x8xf32>, tensor<2x2x3x3xf32>, tensor<2xf32>) -> tensor<1x2x8x8xf32>
-  return %1 : tensor<1x2x8x8xf32>
-}
-
-// -----
-
-// A residual block: the input is read by the conv (transposed) and by the
-// add (as is). The add gets the inverse transpose, both its operands are then
-// transposed alike, and the second sink and hoist leave the block in NHWC.
-// The 1x1 weight's transpose only moves unit dims: canonicalize makes it a
-// reshape, the same bytes, and it stays.
-// HOIST-LABEL: func.func private @residual(%arg0: tensor<1x8x8x2xf32>, %arg1: tensor<2x2x1x1xf32>, %arg2: tensor<2xf32>) -> tensor<1x8x8x2xf32>
-// HOIST-NOT: tosa.transpose
-// HOIST: tosa.reshape %arg1
-// HOIST: %[[C:.*]] = tosa.conv2d %arg0
-// HOIST: tosa.add {{.*}}%arg0{{.*}}%[[C]]
-// HOIST-NOT: tosa.transpose
-// HOIST: return
-func.func private @residual(%x: tensor<1x2x8x8xf32>, %w: tensor<2x2x1x1xf32>, %b: tensor<2xf32>) -> tensor<1x2x8x8xf32> {
-  %to_nhwc = "tosa.const"() <{value = dense<[0, 2, 3, 1]> : tensor<4xi32>}> : () -> tensor<4xi32>
-  %to_nchw = "tosa.const"() <{value = dense<[0, 3, 1, 2]> : tensor<4xi32>}> : () -> tensor<4xi32>
-  %xt = tosa.transpose %x, %to_nhwc : (tensor<1x2x8x8xf32>, tensor<4xi32>) -> tensor<1x8x8x2xf32>
-  %wt = tosa.transpose %w, %to_nhwc : (tensor<2x2x1x1xf32>, tensor<4xi32>) -> tensor<2x1x1x2xf32>
-  %c = tosa.conv2d %xt, %wt, %b {dilation = array<i64: 1, 1>, pad = array<i64: 0, 0, 0, 0>, stride = array<i64: 1, 1>} : (tensor<1x8x8x2xf32>, tensor<2x1x1x2xf32>, tensor<2xf32>) -> tensor<1x8x8x2xf32>
-  %ct = tosa.transpose %c, %to_nchw : (tensor<1x8x8x2xf32>, tensor<4xi32>) -> tensor<1x2x8x8xf32>
-  %s = tosa.add %x, %ct : (tensor<1x2x8x8xf32>, tensor<1x2x8x8xf32>) -> tensor<1x2x8x8xf32>
-  return %s : tensor<1x2x8x8xf32>
-}
-
-func.func @use_residual(%x: tensor<1x2x8x8xf32>, %w: tensor<2x2x1x1xf32>, %b: tensor<2xf32>) -> tensor<1x2x8x8xf32> {
-  %0 = call @residual(%x, %w, %b) : (tensor<1x2x8x8xf32>, tensor<2x2x1x1xf32>, tensor<2xf32>) -> tensor<1x2x8x8xf32>
-  return %0 : tensor<1x2x8x8xf32>
 }

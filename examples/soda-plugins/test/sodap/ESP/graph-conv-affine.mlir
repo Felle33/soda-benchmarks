@@ -14,9 +14,8 @@
 // RUN: python3 %S/Inputs/run_native_host.py %t.fold -16777216 2>&1 | FileCheck %s --check-prefix=RUN-FOLD
 
 // EXACT: tosa.conv2d
-// EXACT-NOT: sodap.folded_channel_affine
 // EXACT: tosa.add
-// FOLD: tosa.conv2d {{.*}}sodap.folded_channel_affine = 1
+// FOLD: tosa.conv2d
 // FOLD-NOT: tosa.add
 // RUN-EXACT: calls conv add
 // RUN-EXACT: result 1.0

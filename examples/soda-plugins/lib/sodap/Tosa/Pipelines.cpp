@@ -4,6 +4,24 @@
 #include "mlir/Pass/PassRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
 using namespace mlir;
+namespace mlir::sodap {
+#define GEN_PASS_DEF_TOSAEXTRACTHARDWARE
+#include "sodap/Tosa/Passes.h.inc"
+namespace {
+struct ExtractHardware : impl::TosaExtractHardwareBase<ExtractHardware> {
+  void runOnOperation() override {
+    auto module=getOperation();
+    auto hardware=[](Operation &op) {return isa<ModuleOp>(op) && op.hasAttr("sodap.tile");};
+    if(!llvm::any_of(*module.getBody(),hardware)) {
+      module.emitError("no source-outlined hardware modules to extract");
+      return signalPassFailure();
+    }
+    for(auto &op:llvm::make_early_inc_range(*module.getBody()))
+      if(!hardware(op))op.erase();
+  }
+};
+} // namespace
+} // namespace mlir::sodap
 namespace {
 struct OutlineOptions : PassPipelineOptions<OutlineOptions> {
   Option<std::string> family{*this,"family",llvm::cl::init("kernel")};
@@ -31,11 +49,10 @@ void mlir::sodap::registerSODAPTosaPipelines() {
     [](OpPassManager &pm,const OutlineOptions &o) {
       std::string outline;
       if(o.family=="kernel") outline="sodap-tosa-outline-kernel";
-      else if(o.family=="gemm") outline="sodap-tosa-outline-operators{source-semantics=true},sodap-join-multiple-tiles,func.func(canonicalize)";
-      else if(o.family=="conv" || o.family=="add") outline=
-        std::string(o.family=="conv" ? "sodap-tosa-outline-convolutions" : "sodap-tosa-outline-additions")+
-        "{lanes="+std::to_string(o.lanes)+" plm-bytes="+std::to_string(o.plmBytes)+
-        (o.family=="add" && !o.tileSizes.empty() ? " tile-sizes="+o.tileSizes.getValue() : "")+"}";
+      else if(o.family=="gemm") outline="sodap-tosa-outline-operators,sodap-join-multiple-tiles,func.func(canonicalize)";
+      else if(o.family=="conv") outline="sodap-tosa-outline-convolutions{lanes="+std::to_string(o.lanes)+"}";
+      else if(o.family=="add") outline="sodap-tosa-outline-additions{lanes="+std::to_string(o.lanes)+
+        " plm-bytes="+std::to_string(o.plmBytes)+(o.tileSizes.empty() ? "" : " tile-sizes="+o.tileSizes.getValue())+"}";
       else llvm::report_fatal_error("unsupported ESP outline family");
       std::string pipeline="func.func(sodap-tosa-raise-transposes,sodap-tosa-fold-constant-transposes),"+outline;
       if(o.family!="kernel") pipeline+=",sodap-tosa-extract-hardware";

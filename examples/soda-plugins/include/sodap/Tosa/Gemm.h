@@ -14,11 +14,11 @@
 #include <optional>
 
 namespace mlir::sodap {
-/// D = alpha * A.B + beta * C, as tosa ops; beta == 0 gives alpha * A.B
+/// D = alpha * A.B + beta * C, as tosa ops; hasC == 0 gives alpha * A.B
 /// whatever C holds. `a` and `b` are tosa.matmul's operands, 1xMxK and 1xKxN;
-/// `c`, MxN, has D's type; `alpha` and `beta` are f32.
+/// `c`, MxN, has D's type; `alpha`, `beta` and `hasC` are f32.
 Value buildGemmBody(OpBuilder &b, Location loc, Value a, Value rhs, Value c,
-                    Value alpha, Value beta, Value hasC = {});
+                    Value alpha, Value beta, Value hasC);
 /// Shared source-expression matching. Hardware outlining and host planning must
 /// agree on the operation, including explicit C presence and scalar operands.
 inline Type squeezeGemmBatch(Type type) {
